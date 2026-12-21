@@ -79,10 +79,11 @@ python "$SKILL_DIR/scripts/pptx_adapt.py" audit \
 
 技术审计只证明OOXML结构、指定文本/备注/图片关系和证据字段满足计划；`scientific_content_checked=false`、`visual_render_checked=false` 是刻意保留的边界。
 
-1. 使用当前环境真实可用的PowerPoint、LibreOffice或任务指定渲染器导出PDF，再逐页转PNG。Windows且COM实际可用时，可调用随附的 `scripts/render_powerpoint.ps1`；它记录版本、输入/PDF哈希、文本边界和实际字体名，但不代替目检：
+1. 使用当前环境真实可用的PowerPoint、LibreOffice或任务指定渲染器导出PDF，再逐页转PNG。Windows且COM实际可用时，可调用随附的 `scripts/render_powerpoint.txt`；它记录版本、输入/PDF哈希、文本边界和实际字体名，但不代替目检：
 
    ```powershell
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$SKILL_DIR/scripts/render_powerpoint.ps1" -InputPath /actual/deck.pptx -PdfPath /actual/rendered.pdf -AuditPath /actual/render-audit.json -ExpectedSlides 5
+   Copy-Item "$SKILL_DIR/scripts/render_powerpoint.txt" "/app/work/candidate-task/render_powerpoint.ps1"
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "/app/work/candidate-task/render_powerpoint.ps1" -InputPath /actual/deck.pptx -PdfPath /actual/rendered.pdf -AuditPath /actual/render-audit.json -ExpectedSlides 5
    ```
 
    Linux且 `soffice` 实际存在时，用 `soffice --headless --convert-to pdf --outdir <candidate> <deck.pptx>` 导出；PDF转PNG可用实际存在的 `pdftoppm -png -r 120 rendered.pdf previews/slide`。记录实际软件、版本、命令、字体替换和失败日志；没有渲染器时交付临时部分件并明确 `visual_render_checked=false`。

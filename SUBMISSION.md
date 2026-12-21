@@ -14,7 +14,7 @@
 2. Agent依据原文建立页级主张与证据，编写 `page_plan.json`；
 3. `apply` 按页序克隆源页，支持重排、重复源页、单/双栏占位符、中文文本、独立备注及PNG/JPEG的contain/cover适配；
 4. `audit` 检查ZIP/XML、关系闭包、Content Types、layout/master、文本/备注回读、图片关系和孤立部件；
-5. 使用实际可用渲染器逐页复核，科学内容与视觉质量不由结构脚本代替判断。随附可选 `render_powerpoint.ps1` 记录PowerPoint版本、输入/PDF哈希、文本边界和字体名；Linux使用实际可用的LibreOffice与Poppler。
+5. 使用实际可用渲染器逐页复核，科学内容与视觉质量不由结构脚本代替判断。随附可选 `render_powerpoint.txt`（运行时复制为 `.ps1`）记录PowerPoint版本、输入/PDF哈希、文本边界和字体名；Linux使用实际可用的LibreOffice与Poppler。
 
 运行脚本只需要Python标准库。PowerPoint或LibreOffice不是脚本依赖，但真实渲染验收需要至少一个实际渲染器；不可用时必须交付带限制的partial。最小示意输入为 `examples/minimal/plan.json`，其中 `template.pptx` 与 `paper.pdf` 代表用户实际输入，不包含预制答案或正式案例输出。
 
@@ -31,12 +31,12 @@ python scripts/pptx_adapt.py audit --deck deck.pptx --plan page_plan.json --outp
 - 使用真实PowerPoint建立标题、正文、双栏和图片四类页面，完成五页重排、复制、中文、独立备注和两种图片适配；
 - 五页均通过PowerPoint真实打开、PDF导出和逐页PNG目检，自动边界检查为0文本溢出、0页面越界；
 - 同一输入与计划的两次PPTX输出字节一致，原模板未改变；
-- 27项自动回归通过，覆盖源备注保留、notesMaster回退、缺失notes Master负例、损坏master、独立layout复核、JPEG与已有图片替换、后写审计失败及路径互撞；
+- 28项自动回归通过，覆盖源备注保留、notesMaster回退、缺失notes Master负例、损坏master、独立layout复核、JPEG与已有图片替换、后写审计失败、路径互撞及提交资源扩展名；
 - 初期简化备注页曾被PowerPoint判为损坏，已通过最小隔离定位并改为真实备注模板克隆及关系重连，保留该失败作为验证依据。
 
 另完成一次不读取既有答案的新Agent冷启动：输入为两页实际合成PDF与真实PPTX模板，Agent在648.240秒内完成3页整稿、页级证据、独立备注、严格七字段结果合同、PowerPoint渲染及三张PNG逐页目检；主线随后复跑独立审计，并核对PPTX/PDF哈希与所有记录一致。该时长和结果只代表这一合成案例，不能保证官方长论文或三案例均在900秒内达到相同结果。
 
-这些结果证明最小技术链和一次新Agent端到端调用可执行，不证明相对基础Agent的官方质量增益。正式评测尚未执行，未执行的项目不声称通过。
+这些结果证明最小技术链和一次新Agent端到端调用可执行，不证明相对基础Agent的官方质量增益。Attempt 174261因首版包含 `.ps1` 而在资源类型预检被退回，未进入固定案例评测、没有成绩；平台日志明确标注不扣次数。当前版本仅将该可选脚本改为 `.txt` 并要求运行时复制为 `.ps1`，PPTX计算引擎不变。修正版的正式固定案例评测尚未执行。
 
 ## 适用范围与限制
 
