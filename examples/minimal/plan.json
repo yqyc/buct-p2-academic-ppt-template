@@ -1,0 +1,30 @@
+{
+  "schema_version": "academic-ppt-template/v1",
+  "base_deck": "template.pptx",
+  "slides": [
+    {
+      "slide_id": "S01-title",
+      "source_slide": 1,
+      "text": {
+        "title": "示意论文标题",
+        "subtitle": "合成最小示例｜不是正式案例结果"
+      },
+      "notes": "说明研究背景与汇报范围。",
+      "evidence": [
+        {"source": "paper.pdf", "locator": "title page", "supports": "论文题名与作者信息"}
+      ]
+    },
+    {
+      "slide_id": "S02-conclusion",
+      "source_slide": 2,
+      "text": {
+        "title": "结论必须与原文证据范围一致",
+        "idx:1": ["保留关键数字与单位", "说明限制，不外推"]
+      },
+      "notes": "先讲结论，再指出证据边界和未解决问题。",
+      "evidence": [
+        {"source": "paper.pdf", "locator": "Conclusion, final paragraph", "supports": "结论与限制"}
+      ]
+    }
+  ]
+}
