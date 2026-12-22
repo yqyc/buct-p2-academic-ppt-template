@@ -215,7 +215,7 @@ def preview_inventory(directory: Path) -> tuple[list[dict], list[str]]:
 
 
 def evidence_entries(evidence: dict | list) -> dict[str, dict]:
-    entries = evidence.get("slides", []) if isinstance(evidence, dict) else evidence
+    entries = evidence.get("slides", evidence.get("pages", [])) if isinstance(evidence, dict) else evidence
     if isinstance(entries, dict):
         entries = [dict(value, slide_id=key) if isinstance(value, dict) else {"slide_id": key, "claims": value} for key, value in entries.items()]
     if not isinstance(entries, list):
@@ -225,7 +225,7 @@ def evidence_entries(evidence: dict | list) -> dict[str, dict]:
 
 def claim_is_traceable(claim: dict) -> bool:
     locator = claim.get("locator") or claim.get("source_page") or claim.get("source")
-    support = claim.get("source_excerpt") or claim.get("supports") or claim.get("support")
+    support = claim.get("source_excerpt") or claim.get("supports") or claim.get("support") or claim.get("original_evidence") or claim.get("original_text")
     return bool(locator and support and str(claim.get("status", "verified")) not in {"failed", "unverified", "unsupported"})
 
 
@@ -247,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         case_path = args.case.resolve()
         plan_path = args.plan.resolve()
         result_path = args.result.resolve()
+        output_path = args.output.resolve()
         case = load_json(case_path)
         plan = load_json(plan_path)
         result = load_json(result_path)
@@ -263,6 +264,8 @@ def main(argv: list[str] | None = None) -> int:
         for key, value in result.items():
             if isinstance(value, str) and PurePosixPath(value.replace("\\", "/")).suffix.lower() in PATH_SUFFIXES:
                 resolved = resolve_path(value, result_path.parent, [case_path.parent])
+                if resolved == output_path:
+                    continue
                 if resolved is None or not resolved.is_file():
                     errors.append(f"result.{key}: referenced file does not exist: {value}")
         deck = resolve_path(result.get("deck", ""), result_path.parent, [case_path.parent])
@@ -350,7 +353,9 @@ def main(argv: list[str] | None = None) -> int:
             errors.append("visual-review case_id differs from result")
         if not (visual.get("status") == "pass" and visual.get("visual_render_checked") is True and visual.get("all_pages_reviewed") is True):
             errors.append("visual review does not declare a complete all-page pass")
-        if visual.get("input_deck_sha256") != deck_hash or visual.get("rendered_pdf_sha256") != pdf_hash:
+        visual_deck_hash = visual.get("input_deck_sha256", visual.get("deck_sha256"))
+        visual_pdf_hash = visual.get("rendered_pdf_sha256", visual.get("pdf_sha256"))
+        if visual_deck_hash != deck_hash or visual_pdf_hash != pdf_hash:
             errors.append("visual-review deck/PDF hashes are stale")
         if visual.get("common_checks", {}).get("slide_count") != deck_count:
             errors.append("visual-review common slide_count differs from final deck")

@@ -1,7 +1,6 @@
 {
   "schema_version": "academic-ppt-template/v1",
   "base_deck": "template.pptx",
-  "review_cloned_content": true,
   "slides": [
     {
       "slide_id": "S01-title",

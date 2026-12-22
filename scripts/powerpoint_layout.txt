@@ -1,0 +1,248 @@
+# PowerPoint COM layout helpers for Windows PowerShell 5.1+.
+# Copy this file to a work directory as powerpoint_layout.ps1, then dot-source it.
+# No machine-specific paths or non-ASCII literals are embedded here.
+
+function New-PTColor([int]$R, [int]$G, [int]$B) {
+    return $R + 256 * $G + 65536 * $B
+}
+
+function Open-PTDeck {
+    param([Parameter(Mandatory=$true)][string]$InputPath)
+    $app = New-Object -ComObject PowerPoint.Application
+    $app.DisplayAlerts = 1
+    try {
+        $presentation = $app.Presentations.Open($InputPath, 0, 0, -1)
+        return @{
+            App = $app
+            Presentation = $presentation
+            Width = $presentation.PageSetup.SlideWidth
+            Height = $presentation.PageSetup.SlideHeight
+        }
+    } catch {
+        try { $app.Quit() } catch {}
+        throw
+    }
+}
+
+function Save-PTDeck {
+    param(
+        [Parameter(Mandatory=$true)][hashtable]$Session,
+        [Parameter(Mandatory=$true)][string]$OutputPath
+    )
+    $Session.Presentation.SaveAs($OutputPath, 24)
+}
+
+function Close-PTDeck {
+    param([Parameter(Mandatory=$true)][hashtable]$Session)
+    $presentation = $Session.Presentation
+    $app = $Session.App
+    if ($null -ne $presentation) { try { $presentation.Close() } catch { Write-Warning $_.Exception.Message } }
+    if ($null -ne $app) { try { $app.Quit() } catch { Write-Warning $_.Exception.Message } }
+    if ($null -ne $presentation) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($presentation) }
+    if ($null -ne $app) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($app) }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+}
+
+function Remove-PTShape {
+    param(
+        [Parameter(Mandatory=$true)]$Slide,
+        [Parameter(Mandatory=$true)][string]$Name
+    )
+    try {
+        $Slide.Shapes.Item($Name).Delete()
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Set-PTText {
+    param(
+        [Parameter(Mandatory=$true)]$Shape,
+        [Parameter(Mandatory=$true)][string]$Text,
+        [Parameter(Mandatory=$true)][double]$X,
+        [Parameter(Mandatory=$true)][double]$Y,
+        [Parameter(Mandatory=$true)][double]$Width,
+        [Parameter(Mandatory=$true)][double]$Height,
+        [Parameter(Mandatory=$true)][double]$FontSize,
+        [int]$Color = 0,
+        [bool]$Bold = $false,
+        [int]$Align = 1,
+        [string]$FontName = 'Microsoft YaHei',
+        [double]$SpaceWithin = 1.08
+    )
+    $Shape.Left = $X; $Shape.Top = $Y; $Shape.Width = $Width; $Shape.Height = $Height
+    $frame = $Shape.TextFrame2
+    $frame.MarginLeft = 0; $frame.MarginRight = 0; $frame.MarginTop = 0; $frame.MarginBottom = 0
+    $frame.WordWrap = -1; $frame.AutoSize = 0; $frame.VerticalAnchor = 1
+    $Shape.TextFrame.AutoSize = 0
+    $range = $frame.TextRange
+    $range.Text = $Text
+    $range.Font.Name = $FontName; $range.Font.NameFarEast = $FontName; $range.Font.Size = $FontSize
+    $range.Font.Fill.ForeColor.RGB = $Color
+    if ($Bold) { $range.Font.Bold = -1 } else { $range.Font.Bold = 0 }
+    $range.ParagraphFormat.Alignment = $Align
+    $range.ParagraphFormat.SpaceWithin = $SpaceWithin
+    $frame.AutoSize = 0; $Shape.TextFrame.AutoSize = 0
+    $Shape.Width = $Width; $Shape.Height = $Height
+}
+
+function Add-PTText {
+    param(
+        [Parameter(Mandatory=$true)]$Slide,
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][string]$Text,
+        [Parameter(Mandatory=$true)][double]$X,
+        [Parameter(Mandatory=$true)][double]$Y,
+        [Parameter(Mandatory=$true)][double]$Width,
+        [Parameter(Mandatory=$true)][double]$Height,
+        [Parameter(Mandatory=$true)][double]$FontSize,
+        [int]$Color = 0,
+        [bool]$Bold = $false,
+        [int]$Align = 1,
+        [string]$FontName = 'Microsoft YaHei',
+        [double]$SpaceWithin = 1.08
+    )
+    $shape = $Slide.Shapes.AddTextbox(1, $X, $Y, $Width, $Height)
+    $shape.Name = $Name
+    Set-PTText -Shape $shape -Text $Text -X $X -Y $Y -Width $Width -Height $Height -FontSize $FontSize -Color $Color -Bold $Bold -Align $Align -FontName $FontName -SpaceWithin $SpaceWithin
+    return $shape
+}
+
+function Set-PTNaturalParagraphs {
+    param(
+        [Parameter(Mandatory=$true)]$Shape,
+        [Parameter(Mandatory=$true)][string[]]$Paragraphs,
+        [Parameter(Mandatory=$true)][double]$X,
+        [Parameter(Mandatory=$true)][double]$Y,
+        [Parameter(Mandatory=$true)][double]$Width,
+        [Parameter(Mandatory=$true)][double]$Height,
+        [Parameter(Mandatory=$true)][double]$FontSize,
+        [int]$Color = 0,
+        [double]$FirstLineIndent = -1,
+        [double]$SpaceAfter = 12,
+        [double]$SpaceWithin = 1.15
+    )
+    if ($FirstLineIndent -lt 0) { $FirstLineIndent = $FontSize * 2 }
+    $text = [string]::Join([string][char]13, $Paragraphs)
+    Set-PTText -Shape $Shape -Text $text -X $X -Y $Y -Width $Width -Height $Height -FontSize $FontSize -Color $Color -SpaceWithin $SpaceWithin
+    $range = $Shape.TextFrame2.TextRange
+    for ($index = 1; $index -le $Paragraphs.Count; $index++) {
+        $paragraph = $range.Paragraphs($index)
+        $paragraph.ParagraphFormat.LeftIndent = 0
+        $paragraph.ParagraphFormat.RightIndent = 0
+        $paragraph.ParagraphFormat.FirstLineIndent = $FirstLineIndent
+        if ($index -lt $Paragraphs.Count) { $paragraph.ParagraphFormat.SpaceAfter = $SpaceAfter } else { $paragraph.ParagraphFormat.SpaceAfter = 0 }
+    }
+    $Shape.TextFrame2.AutoSize = 0; $Shape.TextFrame.AutoSize = 0
+}
+
+function Add-PTNaturalText {
+    param(
+        [Parameter(Mandatory=$true)]$Slide,
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][string[]]$Paragraphs,
+        [Parameter(Mandatory=$true)][double]$X,
+        [Parameter(Mandatory=$true)][double]$Y,
+        [Parameter(Mandatory=$true)][double]$Width,
+        [Parameter(Mandatory=$true)][double]$Height,
+        [Parameter(Mandatory=$true)][double]$FontSize,
+        [int]$Color = 0,
+        [double]$FirstLineIndent = -1,
+        [double]$SpaceAfter = 12,
+        [double]$SpaceWithin = 1.15
+    )
+    $shape = $Slide.Shapes.AddTextbox(1, $X, $Y, $Width, $Height)
+    $shape.Name = $Name
+    Set-PTNaturalParagraphs -Shape $shape -Paragraphs $Paragraphs -X $X -Y $Y -Width $Width -Height $Height -FontSize $FontSize -Color $Color -FirstLineIndent $FirstLineIndent -SpaceAfter $SpaceAfter -SpaceWithin $SpaceWithin
+    return $shape
+}
+
+function Set-PTHangingParagraphs {
+    param(
+        [Parameter(Mandatory=$true)]$Shape,
+        [Parameter(Mandatory=$true)][string[]]$Paragraphs,
+        [Parameter(Mandatory=$true)][double]$X,
+        [Parameter(Mandatory=$true)][double]$Y,
+        [Parameter(Mandatory=$true)][double]$Width,
+        [Parameter(Mandatory=$true)][double]$Height,
+        [Parameter(Mandatory=$true)][double]$FontSize,
+        [int]$Color = 0,
+        [double]$Indent = -1,
+        [double]$SpaceAfter = 6,
+        [double]$SpaceWithin = 1.12
+    )
+    if ($Indent -lt 0) { $Indent = $FontSize * 1.5 }
+    $text = [string]::Join([string][char]13, $Paragraphs)
+    Set-PTText -Shape $Shape -Text $text -X $X -Y $Y -Width $Width -Height $Height -FontSize $FontSize -Color $Color -SpaceWithin $SpaceWithin
+    $range = $Shape.TextFrame2.TextRange
+    for ($index = 1; $index -le $Paragraphs.Count; $index++) {
+        $paragraph = $range.Paragraphs($index)
+        $paragraph.ParagraphFormat.LeftIndent = $Indent
+        $paragraph.ParagraphFormat.FirstLineIndent = -$Indent
+        if ($index -lt $Paragraphs.Count) { $paragraph.ParagraphFormat.SpaceAfter = $SpaceAfter } else { $paragraph.ParagraphFormat.SpaceAfter = 0 }
+    }
+    $Shape.TextFrame2.AutoSize = 0; $Shape.TextFrame.AutoSize = 0
+}
+
+function Add-PTTable {
+    param(
+        [Parameter(Mandatory=$true)]$Slide,
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][object[]]$Values,
+        [Parameter(Mandatory=$true)][double]$X,
+        [Parameter(Mandatory=$true)][double]$Y,
+        [Parameter(Mandatory=$true)][double]$Width,
+        [Parameter(Mandatory=$true)][double]$Height,
+        [Parameter(Mandatory=$true)][double[]]$ColumnWidths,
+        [double]$FontSize = 18,
+        [int]$HeaderFill = 1513239,
+        [int]$BodyFill = 16777215,
+        [int]$AlternateFill = 16053492,
+        [int]$HighlightFill = 15658988,
+        [int]$HighlightRow = 0,
+        [int]$TextColor = 1579032
+    )
+    $rows = $Values.Count
+    $columns = $Values[0].Count
+    if ($ColumnWidths.Count -ne $columns) { throw 'ColumnWidths must match table columns' }
+    $shape = $Slide.Shapes.AddTable($rows, $columns, $X, $Y, $Width, $Height)
+    $shape.Name = $Name
+    $table = $shape.Table
+    for ($column = 1; $column -le $columns; $column++) { $table.Columns.Item($column).Width = $ColumnWidths[$column - 1] }
+    for ($row = 1; $row -le $rows; $row++) {
+        $table.Rows.Item($row).Height = $Height / $rows
+        for ($column = 1; $column -le $columns; $column++) {
+            $cell = $table.Cell($row, $column)
+            $frame = $cell.Shape.TextFrame2
+            $frame.MarginLeft = 10; $frame.MarginRight = 8; $frame.MarginTop = 6; $frame.MarginBottom = 6
+            $range = $frame.TextRange
+            $range.Text = [string]$Values[$row - 1][$column - 1]
+            $range.Font.Name = 'Microsoft YaHei'; $range.Font.NameFarEast = 'Microsoft YaHei'; $range.Font.Size = $FontSize
+            if ($column -eq 1) { $range.ParagraphFormat.Alignment = 1 } else { $range.ParagraphFormat.Alignment = 2 }
+            $cell.Shape.Fill.Solid()
+            if ($row -eq 1) {
+                $range.Font.Fill.ForeColor.RGB = 16777215; $range.Font.Bold = -1; $cell.Shape.Fill.ForeColor.RGB = $HeaderFill
+            } else {
+                $range.Font.Fill.ForeColor.RGB = $TextColor; $range.Font.Bold = 0
+                if (($row % 2) -eq 0) { $cell.Shape.Fill.ForeColor.RGB = $AlternateFill } else { $cell.Shape.Fill.ForeColor.RGB = $BodyFill }
+            }
+            if ($row -eq $HighlightRow) {
+                $range.Font.Bold = -1
+                if ($column -ge 2) { $cell.Shape.Fill.ForeColor.RGB = $HighlightFill }
+            }
+        }
+    }
+    return $shape
+}
+
+function Set-PTNotes {
+    param(
+        [Parameter(Mandatory=$true)]$Slide,
+        [Parameter(Mandatory=$true)][string]$Text
+    )
+    $body = $Slide.NotesPage.Shapes.Placeholders.Item(2)
+    if ($null -eq $body -or $body.HasTextFrame -eq 0) { throw 'Notes body placeholder not found' }
+    $body.TextFrame.TextRange.Text = $Text
+}

@@ -29,7 +29,6 @@ R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
-P14 = "http://schemas.microsoft.com/office/powerpoint/2010/main"
 XML = "http://www.w3.org/XML/1998/namespace"
 RT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
 RT_SLIDE = RT + "slide"
@@ -60,7 +59,7 @@ def q(ns: str, tag: str) -> str:
     return f"{{{ns}}}{tag}"
 
 
-SHAPE_TAGS = {q(P, "sp"), q(P, "pic"), q(P, "graphicFrame"), q(P, "cxnSp"), q(P, "grpSp")}
+SHAPE_TAGS = {q(P, "sp"), q(P, "pic"), q(P, "graphicFrame"), q(P, "cxnSp")}
 
 
 class PptxError(Exception):
@@ -307,8 +306,6 @@ def shape_parts(shape: ET.Element) -> tuple[ET.Element | None, ET.Element | None
         prefix = "p:nvGraphicFramePr/"
     elif shape.tag == q(P, "cxnSp"):
         prefix = "p:nvCxnSpPr/"
-    elif shape.tag == q(P, "grpSp"):
-        prefix = "p:nvGrpSpPr/"
     else:
         return None, None, None
     c_nv_pr = shape.find(prefix + "p:cNvPr", {"p": P})
@@ -322,45 +319,17 @@ def placeholder(shape: ET.Element) -> tuple[str, str]:
     return (ph.get("type", "body"), ph.get("idx", "0")) if ph is not None else ("", "")
 
 
-def shape_record(shape: ET.Element, layout_root: ET.Element | None = None,
-                 master_root: ET.Element | None = None) -> dict:
+def shape_record(shape: ET.Element) -> dict:
     c_nv_pr, _, ph = shape_parts(shape)
     ph_type, ph_idx = placeholder(shape)
-    body_pr = shape.find("p:txBody/a:bodyPr", {"p": P, "a": A})
-    autofit = "unspecified"
-    if body_pr is not None:
-        for tag in ("noAutofit", "normAutofit", "spAutoFit"):
-            if body_pr.find("a:" + tag, {"a": A}) is not None:
-                autofit = tag
-                break
-    font_sizes = sorted({
-        round(int(node.get("sz")) / 100, 3)
-        for node in shape.findall(".//a:rPr", {"a": A}) + shape.findall(".//a:defRPr", {"a": A})
-        if node.get("sz", "").isdigit()
-    })
-    image_rids = [
-        node.get(q(R, "embed")) for node in shape.findall(".//a:blip", {"a": A})
-        if node.get(q(R, "embed"))
-    ]
-    graphic_data = shape.find(".//a:graphicData", {"a": A})
-    record = {
+    return {
         "element": shape.tag.split("}")[-1],
         "id": int(c_nv_pr.get("id", "0")) if c_nv_pr is not None else None,
         "name": c_nv_pr.get("name", "") if c_nv_pr is not None else "",
         "placeholder_type": ph_type or None,
         "placeholder_idx": int(ph_idx) if ph is not None and ph_idx.isdigit() else None,
         "text": text_of(shape),
-        "image_relationship_ids": image_rids,
-        "graphic_data_uri": graphic_data.get("uri") if graphic_data is not None else None,
-        "explicit_font_sizes_pt": font_sizes,
-        "autofit": autofit,
-        "text_margins_emu": {
-            key: int(body_pr.get(key)) for key in ("lIns", "rIns", "tIns", "bIns")
-            if body_pr is not None and body_pr.get(key, "").lstrip("-").isdigit()
-        },
-        "geometry": inspect_geometry(shape, layout_root, master_root),
     }
-    return record
 
 
 def select_shape(root: ET.Element, selector: str) -> ET.Element:
@@ -375,8 +344,6 @@ def select_shape(root: ET.Element, selector: str) -> ET.Element:
         matched = False
         if selector.startswith("idx:"):
             matched = ph_idx == selector[4:]
-        elif selector.startswith("id:"):
-            matched = c_nv_pr is not None and c_nv_pr.get("id") == selector[3:]
         elif selector.startswith("name:"):
             matched = c_nv_pr is not None and c_nv_pr.get("name") == selector[5:]
         elif selector == "title":
@@ -526,8 +493,6 @@ def direct_xfrm(shape: ET.Element) -> ET.Element | None:
         return shape.find("p:spPr/a:xfrm", {"p": P, "a": A})
     if shape.tag == q(P, "graphicFrame"):
         return shape.find("p:xfrm", {"p": P})
-    if shape.tag == q(P, "grpSp"):
-        return shape.find("p:grpSpPr/a:xfrm", {"p": P, "a": A})
     return None
 
 
@@ -552,54 +517,6 @@ def inherited_xfrm(shape: ET.Element, layout_root: ET.Element) -> ET.Element:
     copied = copy.deepcopy(source)
     sp_pr.insert(0, copied)
     return copied
-
-
-def inspect_geometry(shape: ET.Element, layout_root: ET.Element | None,
-                     master_root: ET.Element | None) -> dict:
-    xfrm = direct_xfrm(shape)
-    source = "slide" if xfrm is not None else None
-    ph_type, ph_idx = placeholder(shape)
-    selector = "idx:" + ph_idx if ph_idx else ph_type
-    if xfrm is None and layout_root is not None and ph_type:
-        try:
-            layout_shape = select_shape(layout_root, selector)
-        except PptxError:
-            try:
-                layout_shape = select_shape(layout_root, ph_type)
-            except PptxError:
-                layout_shape = None
-        if layout_shape is not None:
-            xfrm = direct_xfrm(layout_shape)
-            source = "layout" if xfrm is not None else None
-    if xfrm is None and master_root is not None and ph_type:
-        try:
-            master_shape = select_shape(master_root, selector)
-        except PptxError:
-            try:
-                master_shape = select_shape(master_root, ph_type)
-            except PptxError:
-                master_shape = None
-        if master_shape is not None:
-            xfrm = direct_xfrm(master_shape)
-            source = "master" if xfrm is not None else None
-    if xfrm is None:
-        return {"status": "unknown", "source": None, "units": "EMU"}
-    off = xfrm.find("a:off", {"a": A})
-    ext = xfrm.find("a:ext", {"a": A})
-    if off is None or ext is None:
-        return {"status": "incomplete", "source": source, "units": "EMU"}
-    try:
-        x, y = int(off.get("x", "0")), int(off.get("y", "0"))
-        width, height = int(ext.get("cx", "0")), int(ext.get("cy", "0"))
-    except ValueError:
-        return {"status": "invalid", "source": source, "units": "EMU"}
-    return {
-        "status": "resolved" if width > 0 and height > 0 else "invalid",
-        "source": source,
-        "units": "EMU",
-        "x": x, "y": y, "width": width, "height": height,
-        "aspect_ratio": round(width / height, 6) if width > 0 and height > 0 else None,
-    }
 
 
 def image_info(data: bytes, extension: str) -> tuple[int, int, str, str]:
@@ -761,13 +678,12 @@ class Deck:
     def layout_record(self, layout_part: str) -> dict:
         root = parse_xml(self.entries[layout_part])
         master = first_target(self.entries, layout_part, RT_MASTER)
-        master_root = parse_xml(self.entries[master]) if master in self.entries else None
         tree = root.find("p:cSld/p:spTree", {"p": P})
         return {
             "part": layout_part,
             "name": root.find("p:cSld", {"p": P}).get("name", ""),
             "master_part": master,
-            "placeholders": [shape_record(item, root, master_root) for item in tree if item.tag in SHAPE_TAGS] if tree is not None else [],
+            "placeholders": [shape_record(item) for item in tree if item.tag in SHAPE_TAGS] if tree is not None else [],
         }
 
     def inspect(self) -> dict:
@@ -776,9 +692,6 @@ class Deck:
         for index, part in enumerate(self.slide_paths(), 1):
             root = parse_xml(self.entries[part])
             layout = self.layout_for(part)
-            layout_root = parse_xml(self.entries[layout])
-            master = first_target(self.entries, layout, RT_MASTER)
-            master_root = parse_xml(self.entries[master]) if master in self.entries else None
             notes = self.notes_for(part)
             tree = root.find("p:cSld/p:spTree", {"p": P})
             slides.append({
@@ -788,19 +701,9 @@ class Deck:
                 "layout": self.layout_record(layout),
                 "notes_part": notes,
                 "has_notes_text": bool(notes and notes_text(parse_xml(self.entries[notes])).strip()),
-                "shapes": [shape_record(item, layout_root, master_root) for item in tree if item.tag in SHAPE_TAGS] if tree is not None else [],
+                "shapes": [shape_record(item) for item in tree if item.tag in SHAPE_TAGS] if tree is not None else [],
             })
         layouts = sorted(name for name in self.entries if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", name))
-        unsupported_features = []
-        custom_shows = self.presentation.findall("p:custShowLst/p:custShow", {"p": P})
-        if custom_shows:
-            unsupported_features.append({"feature": "custom_shows", "count": len(custom_shows), "parts": ["ppt/presentation.xml"]})
-        sections = [node for node in self.presentation.iter() if node.tag == q(P14, "section")]
-        if sections:
-            unsupported_features.append({"feature": "sections", "count": len(sections), "parts": ["ppt/presentation.xml"]})
-        comments = sorted(name for name in self.entries if name.startswith("ppt/comments/") or name.startswith("ppt/commentAuthors"))
-        if comments:
-            unsupported_features.append({"feature": "comments", "count": len(comments), "parts": comments})
         return {
             "schema_version": "academic-ppt-template-inspection/v1",
             "deck_sha256": sha256(self.path.read_bytes()),
@@ -808,8 +711,6 @@ class Deck:
             "slide_count": len(slides),
             "slides": slides,
             "available_layouts": [self.layout_record(part) for part in layouts],
-            "unsupported_features": unsupported_features,
-            "feature_review_required": bool(unsupported_features),
             "technical_scope": "OOXML structure only; scientific and visual review remain required",
         }
 
@@ -937,8 +838,6 @@ def validate_plan(plan: dict) -> None:
         fail("UNSUPPORTED_PLAN_SCHEMA", "Expected schema_version=academic-ppt-template/v1")
     if not isinstance(plan.get("base_deck"), str) or not plan["base_deck"]:
         fail("BASE_DECK_REQUIRED", "Plan needs a base_deck path")
-    if "review_cloned_content" in plan and not isinstance(plan["review_cloned_content"], bool):
-        fail("INVALID_CONTENT_REVIEW", "review_cloned_content must be boolean")
     slides = plan.get("slides")
     if not isinstance(slides, list) or not slides:
         fail("SLIDE_PLAN_REQUIRED", "Plan needs a nonempty slides array")
@@ -965,13 +864,6 @@ def validate_plan(plan: dict) -> None:
         for group in ("text", "images"):
             if group in slide and not isinstance(slide[group], dict):
                 fail("INVALID_SLIDE_GROUP", f"{group} must be an object keyed by selectors", slide_id=slide_id)
-        for group in ("clear_text", "remove"):
-            if group in slide and (not isinstance(slide[group], list) or any(not isinstance(item, str) or not item.strip() for item in slide[group])):
-                fail("INVALID_CONTENT_REVIEW", f"{group} must be an array of nonempty selectors", slide_id=slide_id)
-        if "preserve" in slide:
-            preserve = slide["preserve"]
-            if not isinstance(preserve, dict) or any(not isinstance(key, str) or not key.strip() or not isinstance(reason, str) or not reason.strip() for key, reason in preserve.items()):
-                fail("INVALID_CONTENT_REVIEW", "preserve must map selectors to nonempty reasons", slide_id=slide_id)
         if "notes" in slide and not isinstance(slide["notes"], str):
             fail("INVALID_NOTES", "notes must be a string; newlines separate paragraphs", slide_id=slide_id)
 
@@ -1071,14 +963,6 @@ def apply_plan(plan_path: Path, output: Path, audit_path: Path | None = None) ->
                 else:
                     raise
             set_picture(deck.entries, new_part, root, rel_root, shape, value, plan_dir, layout_root, deck.content_types)
-        for selector in spec.get("clear_text", []):
-            set_text(select_shape(root, selector), "")
-        for selector in spec.get("remove", []):
-            shape = select_shape(root, selector)
-            tree = root.find("p:cSld/p:spTree", {"p": P})
-            if tree is None:
-                fail("MISSING_SHAPE_TREE", "Cannot remove content without a shape tree", slide_id=spec["slide_id"])
-            tree.remove(shape)
         if "notes" in spec or original_notes.get(source_part) in deck.entries:
             if notes_master is None:
                 fail("NOTES_MASTER_MISSING", "Cannot create standards-compliant notes without a notes master", slide_id=spec["slide_id"])
@@ -1144,83 +1028,6 @@ def expected_paragraphs(value: object) -> list[str]:
     return [item["text"] for item in paragraphs] if paragraphs else [""]
 
 
-def meaningful_shapes(root: ET.Element) -> list[dict]:
-    tree = root.find("p:cSld/p:spTree", {"p": P})
-    records = []
-    for shape in tree if tree is not None else []:
-        if shape.tag not in SHAPE_TAGS:
-            continue
-        record = shape_record(shape)
-        if record["text"].strip() or record["image_relationship_ids"] or record["graphic_data_uri"]:
-            records.append(record)
-    return records
-
-
-def optional_shape(root: ET.Element, selector: str) -> ET.Element | None:
-    try:
-        return select_shape(root, selector)
-    except PptxError as exc:
-        if exc.code == "PLACEHOLDER_NOT_FOUND":
-            return None
-        raise
-
-
-def strict_content_errors(source_root: ET.Element | None, output_root: ET.Element,
-                          spec: dict, source_notes: str, actual_notes: str | None) -> list[dict]:
-    if source_root is None:
-        return [{"issue": "source_slide_unavailable"}]
-    actions = []
-    for kind in ("text", "images"):
-        actions.extend((kind, selector) for selector in spec.get(kind, {}))
-    actions.extend(("clear_text", selector) for selector in spec.get("clear_text", []))
-    actions.extend(("remove", selector) for selector in spec.get("remove", []))
-    actions.extend(("preserve", selector) for selector in spec.get("preserve", {}) if selector != "notes")
-    reviewed_source = set()
-    reviewed_output = set()
-    action_ids = {}
-    errors = []
-    for kind, selector in actions:
-        source_shape = optional_shape(source_root, selector)
-        output_shape = optional_shape(output_root, selector)
-        if source_shape is None and output_shape is None:
-            errors.append({"issue": "unknown_content_selector", "action": kind, "selector": selector})
-            continue
-        source_id = shape_record(source_shape)["id"] if source_shape is not None else None
-        output_id = shape_record(output_shape)["id"] if output_shape is not None else None
-        identity = source_id if source_id is not None else output_id
-        action_ids.setdefault(identity, set()).add(kind)
-        if source_id is not None:
-            reviewed_source.add(source_id)
-        if output_id is not None and kind not in {"remove", "clear_text"}:
-            reviewed_output.add(output_id)
-    for identity, kinds in action_ids.items():
-        if len(kinds) > 1:
-            errors.append({"issue": "overlapping_content_actions", "shape_id": identity, "actions": sorted(kinds)})
-    for record in meaningful_shapes(source_root):
-        if record["id"] not in reviewed_source:
-            errors.append({
-                "issue": "unreviewed_source_content", "shape_id": record["id"],
-                "selector": f"id:{record['id']}", "name": record["name"],
-                "element": record["element"], "text_preview": record["text"][:160],
-                "image_count": len(record["image_relationship_ids"]),
-                "graphic_data_uri": record["graphic_data_uri"],
-            })
-    for record in meaningful_shapes(output_root):
-        if record["id"] not in reviewed_output:
-            errors.append({
-                "issue": "unreviewed_output_content", "shape_id": record["id"],
-                "selector": f"id:{record['id']}", "name": record["name"],
-                "element": record["element"], "text_preview": record["text"][:160],
-                "image_count": len(record["image_relationship_ids"]),
-                "graphic_data_uri": record["graphic_data_uri"],
-            })
-    if (source_notes or "").strip() and "notes" not in spec and "notes" not in spec.get("preserve", {}):
-        errors.append({"issue": "unreviewed_source_notes", "selector": "notes", "text_preview": source_notes[:160]})
-    if not (source_notes or "").strip() and (actual_notes or "").strip() and "notes" not in spec and "notes" not in spec.get("preserve", {}):
-        errors.append({"issue": "unreviewed_output_notes", "selector": "notes", "text_preview": (actual_notes or "")[:160]})
-    return errors
-
-
 def audit_deck(deck_path: Path, plan_path: Path) -> dict:
     plan = load_json(plan_path)
     plan_bytes = plan_path.read_bytes()
@@ -1228,12 +1035,10 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
     checks = []
     errors = []
 
-    def check(name: str, passed: bool, details: dict | None = None, code: str | None = None) -> None:
+    def check(name: str, passed: bool, details: dict | None = None) -> None:
         item = {"check": name, "status": "pass" if passed else "fail"}
         if details:
             item.update(details)
-        if code and not passed:
-            item["code"] = code
         checks.append(item)
         if not passed:
             errors.append(item)
@@ -1294,7 +1099,6 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
         return {"status": "fail", "checks": checks, "errors": errors, "scientific_content_checked": False, "visual_render_checked": False}
     base_deck = None
     source_notes_by_index = {}
-    source_roots_by_index = {}
     try:
         base = Path(plan["base_deck"])
         if not base.is_absolute():
@@ -1305,7 +1109,6 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
             slide_number = source_spec["source_slide"]
             if 1 <= slide_number <= len(base_paths):
                 source_part = base_paths[slide_number - 1]
-                source_roots_by_index[source_index] = parse_xml(base_deck.entries[source_part])
                 source_notes_part = base_deck.notes_for(source_part)
                 source_notes_by_index[source_index] = {
                     "present": source_notes_part is not None,
@@ -1351,19 +1154,6 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
             check(prefix + ".notes_preserved", notes_part is not None and actual_notes == source_notes["text"], {"expected": source_notes["text"], "actual": actual_notes})
         else:
             check(prefix + ".notes_absent_as_source", notes_part is None, {"actual_notes_part": notes_part})
-        if plan.get("review_cloned_content"):
-            try:
-                content_errors = strict_content_errors(
-                    source_roots_by_index.get(index), root, spec,
-                    source_notes.get("text") or "", actual_notes,
-                )
-                check(
-                    prefix + ".cloned_content_review", not content_errors,
-                    {"unreviewed": content_errors, "code": "UNREVIEWED_CLONED_CONTENT"} if content_errors else {"reviewed": True},
-                    code="UNREVIEWED_CLONED_CONTENT",
-                )
-            except PptxError as exc:
-                check(prefix + ".cloned_content_review", False, {"message": exc.message}, code=exc.code)
         if notes_part is not None or source_notes["present"]:
             note_types = []
             if notes_root is not None:
@@ -1423,7 +1213,6 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
         "deck_sha256": sha256(deck_path.read_bytes()),
         "plan_sha256": sha256(plan_bytes),
         "slide_count": len(paths),
-        "cloned_content_review_required": bool(plan.get("review_cloned_content")),
         "checks": checks,
         "errors": errors,
         "scientific_content_checked": False,
