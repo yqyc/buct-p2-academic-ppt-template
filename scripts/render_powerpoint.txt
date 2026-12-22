@@ -20,6 +20,8 @@ try {
     $slideReports = @()
     $overflow = @()
     $outside = @()
+    $tableCellChecks = 0
+    $tableCellCheckFailures = @()
     for ($index = 1; $index -le $presentation.Slides.Count; $index++) {
         $slide = $presentation.Slides.Item($index)
         $noteText = ''
@@ -54,14 +56,47 @@ try {
             } catch {
                 $item.text_check = 'unavailable'
             }
+            $tableCells = @()
+            $hasTable = $false
+            try { $hasTable = ($shape.HasTable -eq -1) } catch {}
+            if ($hasTable) {
+                for ($row = 1; $row -le $shape.Table.Rows.Count; $row++) {
+                    for ($column = 1; $column -le $shape.Table.Columns.Count; $column++) {
+                        $tableCellChecks++
+                        $cellShape = $shape.Table.Cell($row, $column).Shape
+                        $cell = [ordered]@{row=$row; column=$column}
+                        try {
+                            $range = $cellShape.TextFrame2.TextRange
+                            $availableWidth = $cellShape.Width - $cellShape.TextFrame2.MarginLeft - $cellShape.TextFrame2.MarginRight
+                            $availableHeight = $cellShape.Height - $cellShape.TextFrame2.MarginTop - $cellShape.TextFrame2.MarginBottom
+                            $cell.text = $range.Text
+                            $cell.bound_width = $range.BoundWidth
+                            $cell.bound_height = $range.BoundHeight
+                            $cell.available_width = $availableWidth
+                            $cell.available_height = $availableHeight
+                            $cell.font_size = $range.Font.Size
+                            try { $cell.font_name = $range.Font.Name } catch { $cell.font_name = 'mixed-or-unavailable' }
+                            try { $cell.font_name_far_east = $range.Font.NameFarEast } catch { $cell.font_name_far_east = 'mixed-or-unavailable' }
+                            if ($range.BoundWidth -gt ($availableWidth + 2) -or $range.BoundHeight -gt ($availableHeight + 2)) {
+                                $overflow += [ordered]@{slide=$index; shape=$shape.Name; row=$row; column=$column; bound_width=$range.BoundWidth; available_width=$availableWidth; bound_height=$range.BoundHeight; available_height=$availableHeight}
+                            }
+                        } catch {
+                            $cell.text_check = 'unavailable'
+                            $tableCellCheckFailures += [ordered]@{slide=$index; shape=$shape.Name; row=$row; column=$column}
+                        }
+                        $tableCells += [pscustomobject]$cell
+                    }
+                }
+            }
+            if ($hasTable) { $item.table_cells = $tableCells }
             $shapeReports += [pscustomobject]$item
         }
         $slideReports += [pscustomobject]@{index=$index; layout=$slide.CustomLayout.Name; master=$slide.Design.Name; notes=$noteText; shapes=$shapeReports}
     }
     $presentation.SaveAs($PdfPath, 32)
     $result = [ordered]@{
-        status = $(if ($presentation.Slides.Count -eq $ExpectedSlides -and $overflow.Count -eq 0 -and $outside.Count -eq 0 -and (Test-Path -LiteralPath $PdfPath)) {'pass'} else {'fail'})
-        status_scope = 'PowerPoint open, PDF export, text bounds, and shape bounds only; visual review remains required'
+        status = $(if ($presentation.Slides.Count -eq $ExpectedSlides -and $overflow.Count -eq 0 -and $outside.Count -eq 0 -and $tableCellCheckFailures.Count -eq 0 -and (Test-Path -LiteralPath $PdfPath)) {'pass'} else {'fail'})
+        status_scope = 'PowerPoint open, PDF export, available shape text bounds, native table-cell text bounds, and shape bounds; visual review remains required'
         renderer = 'Microsoft PowerPoint COM'
         renderer_version = $rendererVersion
         renderer_build = $rendererBuild
@@ -78,6 +113,8 @@ try {
         pdf = $PdfPath
         overflow = $overflow
         outside_slide = $outside
+        table_cell_check_count = $tableCellChecks
+        table_cell_check_failures = $tableCellCheckFailures
         slides = $slideReports
     }
     [System.IO.File]::WriteAllText($AuditPath, ($result | ConvertTo-Json -Depth 7), [System.Text.UTF8Encoding]::new($false))
@@ -85,7 +122,7 @@ try {
     $presentation = $null
     $app.Quit()
     $app = $null
-    Write-Output (@{status=$result.status; slides=$result.slide_count; overflow=$overflow.Count; outside=$outside.Count; pdf=$PdfPath} | ConvertTo-Json -Compress)
+    Write-Output (@{status=$result.status; slides=$result.slide_count; overflow=$overflow.Count; outside=$outside.Count; table_cells=$tableCellChecks; table_cell_failures=$tableCellCheckFailures.Count; pdf=$PdfPath} | ConvertTo-Json -Compress)
     if ($result.status -ne 'pass') { exit 1 }
 } finally {
     if ($null -ne $presentation) { try { $presentation.Close() } catch {} }

@@ -12,6 +12,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -383,6 +384,27 @@ def clone_placeholder_from_layout(slide_root: ET.Element, layout_root: ET.Elemen
     return shape
 
 
+PARAGRAPH_FORMAT_OPTIONS = {"first_line_indent_pt", "space_after_pt", "line_spacing"}
+
+
+def number_in_range(value: object, code: str, message: str, minimum: float, maximum: float) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)) \
+            or not minimum <= float(value) <= maximum:
+        fail(code, message, minimum=minimum, maximum=maximum, value=value)
+    return float(value)
+
+
+def validate_paragraph_format(spec: dict) -> None:
+    limits = {
+        "first_line_indent_pt": ("INVALID_FIRST_LINE_INDENT", "first_line_indent_pt must be between 0 and 288", 0, 288),
+        "space_after_pt": ("INVALID_SPACE_AFTER", "space_after_pt must be between 0 and 144", 0, 144),
+        "line_spacing": ("INVALID_LINE_SPACING", "line_spacing must be between 0.8 and 3.0", 0.8, 3.0),
+    }
+    for key, (code, message, minimum, maximum) in limits.items():
+        if key in spec:
+            number_in_range(spec[key], code, message, minimum, maximum)
+
+
 def normalize_paragraphs(value: object) -> tuple[list[dict], dict]:
     options: dict = {}
     if isinstance(value, dict) and "paragraphs" in value:
@@ -402,20 +424,25 @@ def normalize_paragraphs(value: object) -> tuple[list[dict], dict]:
         spec = {"text": item} if isinstance(item, str) else item
         if not isinstance(spec, dict) or not isinstance(spec.get("text"), str):
             fail("INVALID_PARAGRAPH", "Each paragraph needs a string text field")
-        unknown_spec = set(spec) - {"text", "level", "font_size_pt", "bold", "italic"}
+        unknown_spec = set(spec) - {"text", "level", "font_size_pt", "bold", "italic", *PARAGRAPH_FORMAT_OPTIONS}
         if unknown_spec:
             fail("UNKNOWN_PARAGRAPH_OPTION", "Unsupported paragraph options", options=sorted(unknown_spec))
         text = spec["text"]
         if "\n" in text or "\r" in text:
             fail("TEXT_NEWLINE_USE_PARAGRAPHS", "Use separate paragraph objects instead of embedded newlines")
         level = spec.get("level", options.get("level"))
-        if level is not None and (not isinstance(level, int) or not 0 <= level <= 8):
+        if level is not None and (not isinstance(level, int) or isinstance(level, bool) or not 0 <= level <= 8):
             fail("INVALID_PARAGRAPH_LEVEL", "Paragraph level must be an integer from 0 through 8")
+        validate_paragraph_format(spec)
         paragraphs.append(spec)
-    allowed = {"font_size_pt", "bold", "italic", "level"}
+    allowed = {"font_size_pt", "bold", "italic", "level", *PARAGRAPH_FORMAT_OPTIONS}
     unknown = set(options) - allowed
     if unknown:
         fail("UNKNOWN_TEXT_OPTION", "Unsupported text options", options=sorted(unknown))
+    option_level = options.get("level")
+    if option_level is not None and (not isinstance(option_level, int) or isinstance(option_level, bool) or not 0 <= option_level <= 8):
+        fail("INVALID_PARAGRAPH_LEVEL", "Paragraph level must be an integer from 0 through 8")
+    validate_paragraph_format(options)
     return paragraphs, options
 
 
@@ -432,6 +459,51 @@ def apply_run_style(r_pr: ET.Element, spec: dict, options: dict) -> None:
             if not isinstance(merged[key], bool):
                 fail("INVALID_RUN_STYLE", f"{key} must be boolean")
             r_pr.set(attribute, "1" if merged[key] else "0")
+
+
+def paragraph_format_request(spec: dict, options: dict) -> dict:
+    merged = dict(options)
+    merged.update({key: spec[key] for key in PARAGRAPH_FORMAT_OPTIONS if key in spec})
+    request = {}
+    if "first_line_indent_pt" in merged:
+        request["marL"] = 0
+        request["indent"] = int(round(float(merged["first_line_indent_pt"]) * 12700))
+    if "line_spacing" in merged:
+        request["line_spacing_pct"] = int(round(float(merged["line_spacing"]) * 100000))
+    if "space_after_pt" in merged:
+        request["space_after_pts"] = int(round(float(merged["space_after_pt"]) * 100))
+    return request
+
+
+def replace_spacing(p_pr: ET.Element, tag: str, value_tag: str, value: int) -> None:
+    old = p_pr.find("a:" + tag, {"a": A})
+    if old is not None:
+        p_pr.remove(old)
+    rank = {"lnSpc": 0, "spcBef": 1, "spcAft": 2}
+    position = 0
+    for index, child in enumerate(list(p_pr)):
+        child_tag = child.tag.split("}")[-1]
+        if child_tag in rank and rank[child_tag] < rank[tag]:
+            position = index + 1
+    spacing = ET.Element(q(A, tag))
+    ET.SubElement(spacing, q(A, value_tag), {"val": str(value)})
+    p_pr.insert(position, spacing)
+
+
+def apply_paragraph_style(p_pr: ET.Element | None, spec: dict, options: dict) -> ET.Element | None:
+    request = paragraph_format_request(spec, options)
+    if not request:
+        return p_pr
+    if p_pr is None:
+        p_pr = ET.Element(q(A, "pPr"))
+    if "marL" in request:
+        p_pr.set("marL", str(request["marL"]))
+        p_pr.set("indent", str(request["indent"]))
+    if "line_spacing_pct" in request:
+        replace_spacing(p_pr, "lnSpc", "spcPct", request["line_spacing_pct"])
+    if "space_after_pts" in request:
+        replace_spacing(p_pr, "spcAft", "spcPts", request["space_after_pts"])
+    return p_pr
 
 
 def set_text(shape: ET.Element, value: object) -> None:
@@ -463,6 +535,7 @@ def set_text(shape: ET.Element, value: object) -> None:
             if p_pr is None:
                 p_pr = ET.Element(q(A, "pPr"))
             p_pr.set("lvl", str(level))
+        p_pr = apply_paragraph_style(p_pr, spec, options)
         if p_pr is not None:
             paragraph.append(p_pr)
         if spec["text"]:
@@ -488,6 +561,80 @@ def paragraphs_of(shape: ET.Element) -> list[str]:
     return ["".join(node.text or "" for node in paragraph.findall(".//" + q(A, "t"))) for paragraph in tx_body.findall("a:p", {"a": A})]
 
 
+def paragraph_formats_of(shape: ET.Element) -> list[dict]:
+    tx_body = shape.find("p:txBody", {"p": P})
+    if tx_body is None:
+        return []
+    records = []
+    for paragraph in tx_body.findall("a:p", {"a": A}):
+        p_pr = paragraph.find("a:pPr", {"a": A})
+        record = {}
+        if p_pr is not None:
+            for key in ("marL", "indent"):
+                if p_pr.get(key) is not None:
+                    record[key] = int(p_pr.get(key))
+            line_spacing = p_pr.find("a:lnSpc/a:spcPct", {"a": A})
+            space_after = p_pr.find("a:spcAft/a:spcPts", {"a": A})
+            if line_spacing is not None:
+                record["line_spacing_pct"] = int(line_spacing.get("val"))
+            if space_after is not None:
+                record["space_after_pts"] = int(space_after.get("val"))
+        records.append(record)
+    return records
+
+
+def expected_paragraph_formats(value: object) -> list[dict]:
+    paragraphs, options = normalize_paragraphs(value)
+    if not paragraphs:
+        paragraphs = [{"text": ""}]
+    return [paragraph_format_request(spec, options) for spec in paragraphs]
+
+
+def expected_text_styles(value: object) -> list[dict]:
+    paragraphs, options = normalize_paragraphs(value)
+    if not paragraphs:
+        paragraphs = [{"text": ""}]
+    expected = []
+    for spec in paragraphs:
+        merged = dict(options)
+        merged.update({key: spec[key] for key in ("font_size_pt", "bold", "italic", "level") if key in spec})
+        request = {}
+        if "font_size_pt" in merged:
+            request["font_size"] = int(round(float(merged["font_size_pt"]) * 100))
+        for key in ("bold", "italic", "level"):
+            if key in merged:
+                request[key] = merged[key]
+        expected.append(request)
+    return expected
+
+
+def run_style_record(r_pr: ET.Element | None) -> dict:
+    if r_pr is None:
+        return {"font_size": None, "bold": None, "italic": None}
+    size = r_pr.get("sz")
+    return {
+        "font_size": int(size) if size and size.isdigit() else size,
+        "bold": True if r_pr.get("b") == "1" else False if r_pr.get("b") == "0" else r_pr.get("b"),
+        "italic": True if r_pr.get("i") == "1" else False if r_pr.get("i") == "0" else r_pr.get("i"),
+    }
+
+
+def text_styles_of(shape: ET.Element) -> list[dict]:
+    tx_body = shape.find("p:txBody", {"p": P})
+    if tx_body is None:
+        return []
+    records = []
+    for paragraph in tx_body.findall("a:p", {"a": A}):
+        p_pr = paragraph.find("a:pPr", {"a": A})
+        level = p_pr.get("lvl") if p_pr is not None else None
+        records.append({
+            "level": int(level) if level and level.isdigit() else level,
+            "runs": [run_style_record(node) for node in paragraph.findall("a:r/a:rPr", {"a": A})],
+            "end": run_style_record(paragraph.find("a:endParaRPr", {"a": A})),
+        })
+    return records
+
+
 def direct_xfrm(shape: ET.Element) -> ET.Element | None:
     if shape.tag in {q(P, "sp"), q(P, "pic"), q(P, "cxnSp")}:
         return shape.find("p:spPr/a:xfrm", {"p": P, "a": A})
@@ -496,7 +643,7 @@ def direct_xfrm(shape: ET.Element) -> ET.Element | None:
     return None
 
 
-def inherited_xfrm(shape: ET.Element, layout_root: ET.Element) -> ET.Element:
+def inherited_xfrm(shape: ET.Element, layout_root: ET.Element, master_root: ET.Element | None = None) -> ET.Element:
     existing = direct_xfrm(shape)
     if existing is not None:
         return existing
@@ -504,19 +651,90 @@ def inherited_xfrm(shape: ET.Element, layout_root: ET.Element) -> ET.Element:
     if not ph_type:
         fail("MISSING_SHAPE_GEOMETRY", "Shape has no geometry or placeholder inheritance")
     selector = "idx:" + ph_idx if ph_idx else ph_type
-    try:
-        layout_shape = select_shape(layout_root, selector)
-    except PptxError:
-        layout_shape = select_shape(layout_root, ph_type)
-    source = direct_xfrm(layout_shape)
+    source = None
+    for root in (layout_root, master_root):
+        if root is None:
+            continue
+        for candidate_selector in dict.fromkeys((selector, ph_type)):
+            try:
+                candidate = select_shape(root, candidate_selector)
+            except PptxError:
+                continue
+            source = direct_xfrm(candidate)
+            if source is not None:
+                break
+        if source is not None:
+            break
     if source is None:
-        fail("MISSING_SHAPE_GEOMETRY", "No geometry is available on slide or layout")
+        fail("MISSING_SHAPE_GEOMETRY", "No geometry is available on slide, layout, or master")
     sp_pr = shape.find("p:spPr", {"p": P})
     if sp_pr is None:
         sp_pr = ET.SubElement(shape, q(P, "spPr"))
     copied = copy.deepcopy(source)
     sp_pr.insert(0, copied)
     return copied
+
+
+def normalize_geometry_spec(value: object) -> dict:
+    if not isinstance(value, dict) or not value:
+        fail("INVALID_GEOMETRY_SPEC", "Geometry must be a nonempty object with point-valued fields")
+    unknown = set(value) - {"x_pt", "y_pt", "width_pt", "height_pt"}
+    if unknown:
+        fail("UNKNOWN_GEOMETRY_OPTION", "Unsupported geometry options", options=sorted(unknown))
+    normalized = {}
+    for key, raw in value.items():
+        minimum = 0 if key in {"x_pt", "y_pt"} else 0
+        number = number_in_range(raw, "INVALID_GEOMETRY_VALUE", f"{key} must be finite and nonnegative", minimum, 10000)
+        normalized[key[:-3]] = int(round(number * 12700))
+    return normalized
+
+
+def set_geometry(shape: ET.Element, value: object, layout_root: ET.Element, slide_size: tuple[int, int], master_root: ET.Element | None = None) -> None:
+    spec = normalize_geometry_spec(value)
+    if shape.tag == q(P, "pic") or placeholder(shape)[0] == "pic":
+        fail("PICTURE_GEOMETRY_UNSUPPORTED", "Use images.fit=contain|cover for pictures and picture placeholders; direct geometry cannot stretch them")
+    if shape.tag == q(P, "graphicFrame"):
+        xfrm = direct_xfrm(shape)
+        if xfrm is None:
+            fail("MISSING_SHAPE_GEOMETRY", "Graphic frame has no direct geometry")
+    else:
+        xfrm = inherited_xfrm(shape, layout_root, master_root)
+    off = xfrm.find("a:off", {"a": A})
+    ext = xfrm.find("a:ext", {"a": A})
+    if off is None or ext is None:
+        fail("MISSING_SHAPE_GEOMETRY", "Geometry needs a:off and a:ext")
+    if "x" in spec:
+        off.set("x", str(spec["x"]))
+    if "y" in spec:
+        off.set("y", str(spec["y"]))
+    if "width" in spec:
+        ext.set("cx", str(spec["width"]))
+    if "height" in spec:
+        ext.set("cy", str(spec["height"]))
+    x, y = int(off.get("x", "0")), int(off.get("y", "0"))
+    cx, cy = int(ext.get("cx", "0")), int(ext.get("cy", "0"))
+    if x < 0 or y < 0 or x + cx > slide_size[0] or y + cy > slide_size[1]:
+        fail("GEOMETRY_OUTSIDE_SLIDE", "Requested shape geometry exceeds slide bounds")
+    if cx < 0 or cy < 0 or (shape.tag != q(P, "cxnSp") and min(cx, cy) <= 0):
+        fail("INVALID_SHAPE_GEOMETRY", "Non-connector shapes need positive width and height")
+
+
+def remove_named_shape(slide_root: ET.Element, selector: str, edit_groups: dict[str, dict] | None = None) -> None:
+    if not isinstance(selector, str) or not selector.startswith("name:") or not selector[5:]:
+        fail("REMOVE_REQUIRES_NAME", "remove_shapes accepts only explicit name:VALUE selectors")
+    shape = select_shape(slide_root, selector)
+    for group, edits in (edit_groups or {}).items():
+        for edit_selector in edits:
+            try:
+                edited = select_shape(slide_root, edit_selector)
+            except PptxError as exc:
+                if exc.code == "PLACEHOLDER_NOT_FOUND":
+                    continue
+                raise
+            if edited is shape:
+                fail("REMOVE_EDIT_CONFLICT", "A removed shape cannot also be edited through another selector", selector=selector, edit_selector=edit_selector, group=group)
+    tree = slide_root.find("p:cSld/p:spTree", {"p": P})
+    tree.remove(shape)
 
 
 def image_info(data: bytes, extension: str) -> tuple[int, int, str, str]:
@@ -556,23 +774,59 @@ def image_info(data: bytes, extension: str) -> tuple[int, int, str, str]:
     return width, height, mime, ext
 
 
-def set_picture(entries: dict[str, bytes], slide_part: str, slide_root: ET.Element, rel_root: ET.Element,
-                shape: ET.Element, spec: object, plan_dir: Path, layout_root: ET.Element,
-                content_types: ET.Element) -> None:
+def planned_image_path(spec: object, plan_dir: Path) -> Path:
     if not isinstance(spec, dict) or not isinstance(spec.get("path"), str):
         fail("INVALID_IMAGE_SPEC", "Image value needs path and optional fit=contain|cover")
-    fit = spec.get("fit", "contain")
-    if fit not in {"contain", "cover"}:
-        fail("UNSUPPORTED_IMAGE_FIT", "Image fit must be contain or cover; stretch is intentionally unsupported")
     path = Path(spec["path"])
     if not path.is_absolute():
         path = (plan_dir / path).resolve()
     if not path.is_file():
         fail("IMAGE_NOT_FOUND", "Image does not exist", path=str(path))
+    return path
+
+
+def apply_picture_container(xfrm: ET.Element, spec: dict, slide_size: tuple[int, int] | None) -> None:
+    if "container" not in spec:
+        return
+    container = normalize_geometry_spec(spec["container"])
+    if set(container) != {"x", "y", "width", "height"}:
+        fail("INVALID_IMAGE_CONTAINER", "container requires exactly x_pt, y_pt, width_pt, and height_pt")
+    if container["width"] <= 0 or container["height"] <= 0:
+        fail("INVALID_IMAGE_CONTAINER", "Image container width and height must be positive")
+    if slide_size is None:
+        fail("MISSING_SLIDE_SIZE", "Image container validation needs the slide size")
+    if container["x"] + container["width"] > slide_size[0] or container["y"] + container["height"] > slide_size[1]:
+        fail("IMAGE_CONTAINER_OUTSIDE_SLIDE", "Image container exceeds slide bounds")
+    off = xfrm.find("a:off", {"a": A})
+    ext = xfrm.find("a:ext", {"a": A})
+    if off is None or ext is None:
+        fail("MISSING_SHAPE_GEOMETRY", "Picture container needs a:off and a:ext")
+    off.set("x", str(container["x"]))
+    off.set("y", str(container["y"]))
+    ext.set("cx", str(container["width"]))
+    ext.set("cy", str(container["height"]))
+
+
+def set_picture(entries: dict[str, bytes], slide_part: str, slide_root: ET.Element, rel_root: ET.Element,
+                shape: ET.Element, spec: object, plan_dir: Path, layout_root: ET.Element,
+                content_types: ET.Element, master_root: ET.Element | None = None,
+                slide_size: tuple[int, int] | None = None) -> None:
+    if not isinstance(spec, dict) or not isinstance(spec.get("path"), str):
+        fail("INVALID_IMAGE_SPEC", "Image value needs path and optional fit=contain|cover")
+    unknown = set(spec) - {"path", "fit", "create_from_layout", "container", "z_order"}
+    if unknown:
+        fail("UNKNOWN_IMAGE_OPTION", "Unsupported image options", options=sorted(unknown))
+    fit = spec.get("fit", "contain")
+    if fit not in {"contain", "cover"}:
+        fail("UNSUPPORTED_IMAGE_FIT", "Image fit must be contain or cover; stretch is intentionally unsupported")
+    if spec.get("z_order", "preserve") not in {"preserve", "front"}:
+        fail("INVALID_IMAGE_Z_ORDER", "Image z_order must be preserve or front")
+    path = planned_image_path(spec, plan_dir)
     data = path.read_bytes()
     width, height, mime, ext = image_info(data, path.suffix)
     content_type_default(content_types, ext, mime)
-    xfrm = inherited_xfrm(shape, layout_root)
+    xfrm = inherited_xfrm(shape, layout_root, master_root)
+    apply_picture_container(xfrm, spec, slide_size)
     off = xfrm.find("a:off", {"a": A})
     ext_node = xfrm.find("a:ext", {"a": A})
     if off is None or ext_node is None:
@@ -628,6 +882,7 @@ def set_picture(entries: dict[str, bytes], slide_part: str, slide_root: ET.Eleme
         position = list(tree).index(shape)
         tree.remove(shape)
         tree.insert(position, pic)
+        shape = pic
     elif shape.tag == q(P, "pic"):
         blip = shape.find("p:blipFill/a:blip", {"p": P, "a": A})
         if blip is None:
@@ -642,6 +897,259 @@ def set_picture(entries: dict[str, bytes], slide_part: str, slide_root: ET.Eleme
             blip_fill.insert(1, ET.Element(q(A, "srcRect"), src_rect_values))
     else:
         fail("IMAGE_TARGET_NOT_SHAPE", "Images require a picture or placeholder shape")
+    if spec.get("z_order") == "front":
+        tree = slide_root.find("p:cSld/p:spTree", {"p": P})
+        tree.remove(shape)
+        extension = tree.find("p:extLst", {"p": P})
+        if extension is None:
+            tree.append(shape)
+        else:
+            tree.insert(list(tree).index(extension), shape)
+
+
+def expected_picture_geometry(source_shape: ET.Element, spec: dict, plan_dir: Path,
+                              layout_root: ET.Element, master_root: ET.Element | None,
+                              slide_size: tuple[int, int] | None = None) -> dict:
+    path = planned_image_path(spec, plan_dir)
+    data = path.read_bytes()
+    width, height, _, _ = image_info(data, path.suffix)
+    shape_copy = copy.deepcopy(source_shape)
+    xfrm = inherited_xfrm(shape_copy, layout_root, master_root)
+    apply_picture_container(xfrm, spec, slide_size)
+    off = xfrm.find("a:off", {"a": A})
+    ext = xfrm.find("a:ext", {"a": A})
+    x, y = int(off.get("x", "0")), int(off.get("y", "0"))
+    cx, cy = int(ext.get("cx", "0")), int(ext.get("cy", "0"))
+    if cx <= 0 or cy <= 0:
+        fail("INVALID_SHAPE_GEOMETRY", "Picture container dimensions must be positive")
+    fit = spec.get("fit", "contain")
+    src_rect = {}
+    if fit == "contain":
+        scale = min(cx / width, cy / height)
+        new_cx, new_cy = int(round(width * scale)), int(round(height * scale))
+        x, y = x + (cx - new_cx) // 2, y + (cy - new_cy) // 2
+        cx, cy = new_cx, new_cy
+    elif fit == "cover":
+        image_ratio = width / height
+        box_ratio = cx / cy
+        if image_ratio > box_ratio:
+            crop = int(round((1 - box_ratio / image_ratio) * 50000))
+            src_rect = {"l": str(crop), "r": str(crop)}
+        elif image_ratio < box_ratio:
+            crop = int(round((1 - image_ratio / box_ratio) * 50000))
+            src_rect = {"t": str(crop), "b": str(crop)}
+    else:
+        fail("UNSUPPORTED_IMAGE_FIT", "Image fit must be contain or cover")
+    return {"geometry": {"x": x, "y": y, "cx": cx, "cy": cy}, "srcRect": src_rect, "sha256": sha256(data)}
+
+
+TABLE_COLORS = {
+    "header_fill": "17365D",
+    "body_fill": "FFFFFF",
+    "alternate_fill": "F3F6FA",
+    "highlight_fill": "FFF2CC",
+    "text_color": "17202A",
+    "header_text_color": "FFFFFF",
+    "grid_color": "D9E2F3",
+}
+
+
+def normalize_table_spec(value: object) -> dict:
+    if not isinstance(value, dict):
+        fail("INVALID_TABLE_SPEC", "Each table must be an object")
+    allowed = {"name", "x_pt", "y_pt", "width_pt", "height_pt", "rows", "column_widths_pt", "font_size_pt", "font_family", "header", "highlight_row", *TABLE_COLORS}
+    unknown = set(value) - allowed
+    if unknown:
+        fail("UNKNOWN_TABLE_OPTION", "Unsupported table options", options=sorted(unknown))
+    name = value.get("name")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
+        fail("INVALID_TABLE_NAME", "Table name must be a short portable identifier")
+    normalized = {"name": name}
+    for key in ("x_pt", "y_pt", "width_pt", "height_pt"):
+        minimum = 0 if key in {"x_pt", "y_pt"} else 0.01
+        number = number_in_range(value.get(key), "INVALID_TABLE_GEOMETRY", f"{key} is required and must be positive", minimum, 10000)
+        normalized[key] = number
+        normalized[key[:-3]] = int(round(number * 12700))
+    rows = value.get("rows")
+    if not isinstance(rows, list) or not rows or len(rows) > 100:
+        fail("INVALID_TABLE_ROWS", "Table rows must be a nonempty array with at most 100 rows")
+    column_count = None
+    normalized_rows = []
+    for row in rows:
+        if not isinstance(row, list) or not row or len(row) > 30:
+            fail("INVALID_TABLE_ROW", "Every table row must be a nonempty array with at most 30 cells")
+        if column_count is None:
+            column_count = len(row)
+        if len(row) != column_count:
+            fail("TABLE_NOT_RECTANGULAR", "Every table row must have the same number of cells")
+        normalized_row = []
+        for cell in row:
+            if not isinstance(cell, str):
+                fail("INVALID_TABLE_CELL", "Table cells must be strings so numeric formatting stays explicit")
+            if "\n" in cell or "\r" in cell:
+                fail("TABLE_CELL_NEWLINE", "Table cells cannot contain embedded newlines")
+            normalized_row.append(cell)
+        normalized_rows.append(normalized_row)
+    normalized["rows"] = normalized_rows
+    column_widths = value.get("column_widths_pt")
+    if column_widths is None:
+        column_widths = [normalized["width_pt"] / column_count] * column_count
+    if not isinstance(column_widths, list) or len(column_widths) != column_count:
+        fail("INVALID_COLUMN_WIDTHS", "column_widths_pt must match the table column count")
+    widths = [number_in_range(item, "INVALID_COLUMN_WIDTHS", "Column widths must be positive", 0.01, normalized["width_pt"]) for item in column_widths]
+    if abs(sum(widths) - normalized["width_pt"]) > 0.01:
+        fail("COLUMN_WIDTH_SUM_MISMATCH", "column_widths_pt must sum to width_pt", expected=normalized["width_pt"], actual=sum(widths))
+    normalized["column_widths_pt"] = widths
+    raw_widths = [width * 12700 for width in widths]
+    scale = normalized["width"] / sum(raw_widths)
+    normalized["column_widths"] = [int(round(item * scale)) for item in raw_widths]
+    normalized["column_widths"][-1] += normalized["width"] - sum(normalized["column_widths"])
+    normalized["font_size_pt"] = number_in_range(value.get("font_size_pt", 18), "INVALID_FONT_SIZE", "font_size_pt must be between 6 and 96", 6, 96)
+    font_family = value.get("font_family")
+    if font_family is not None and (not isinstance(font_family, str) or not font_family.strip() or any(ord(char) < 32 for char in font_family)):
+        fail("INVALID_TABLE_FONT_FAMILY", "font_family must be a nonempty font name without control characters")
+    normalized["font_family"] = font_family
+    header = value.get("header", True)
+    if not isinstance(header, bool):
+        fail("INVALID_TABLE_HEADER", "header must be boolean")
+    normalized["header"] = header
+    highlight = value.get("highlight_row")
+    if highlight is not None and (not isinstance(highlight, int) or isinstance(highlight, bool) or not 1 <= highlight <= len(rows)):
+        fail("INVALID_HIGHLIGHT_ROW", "highlight_row must be a 1-based row index")
+    normalized["highlight_row"] = highlight
+    for key, default in TABLE_COLORS.items():
+        color = value.get(key, "#" + default)
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+            fail("INVALID_TABLE_COLOR", f"{key} must be a #RRGGBB color")
+        normalized[key] = color[1:].upper()
+    row_height = normalized["height"] / len(rows)
+    normalized["row_heights"] = [int(round(row_height))] * len(rows)
+    normalized["row_heights"][-1] += normalized["height"] - sum(normalized["row_heights"])
+    return normalized
+
+
+def color_fill(parent: ET.Element, color: str) -> ET.Element:
+    fill = ET.SubElement(parent, q(A, "solidFill"))
+    ET.SubElement(fill, q(A, "srgbClr"), {"val": color})
+    return fill
+
+
+def apply_table_typefaces(r_pr: ET.Element, font_family: str | None) -> None:
+    if font_family:
+        for tag in ("latin", "ea", "cs"):
+            ET.SubElement(r_pr, q(A, tag), {"typeface": font_family})
+
+
+def add_table(slide_root: ET.Element, value: object, slide_size: tuple[int, int]) -> None:
+    spec = normalize_table_spec(value)
+    slide_cx, slide_cy = slide_size
+    if spec["x"] + spec["width"] > slide_cx or spec["y"] + spec["height"] > slide_cy:
+        fail("TABLE_OUTSIDE_SLIDE", "Table geometry exceeds the slide bounds", table=spec["name"])
+    tree = slide_root.find("p:cSld/p:spTree", {"p": P})
+    if tree is None:
+        fail("MISSING_SHAPE_TREE", "Target slide has no shape tree")
+    used_ids = []
+    used_names = set()
+    for item in tree.iter():
+        if item.tag == q(P, "cNvPr"):
+            if item.get("id", "").isdigit():
+                used_ids.append(int(item.get("id")))
+            used_names.add(item.get("name", ""))
+    if spec["name"] in used_names:
+        fail("DUPLICATE_TABLE_NAME", "Table name collides with an existing shape", table=spec["name"])
+    frame = ET.Element(q(P, "graphicFrame"))
+    nv = ET.SubElement(frame, q(P, "nvGraphicFramePr"))
+    ET.SubElement(nv, q(P, "cNvPr"), {"id": str(max(used_ids, default=0) + 1), "name": spec["name"]})
+    c_nv = ET.SubElement(nv, q(P, "cNvGraphicFramePr"))
+    ET.SubElement(c_nv, q(A, "graphicFrameLocks"), {"noGrp": "1"})
+    ET.SubElement(nv, q(P, "nvPr"))
+    xfrm = ET.SubElement(frame, q(P, "xfrm"))
+    ET.SubElement(xfrm, q(A, "off"), {"x": str(spec["x"]), "y": str(spec["y"])})
+    ET.SubElement(xfrm, q(A, "ext"), {"cx": str(spec["width"]), "cy": str(spec["height"])})
+    graphic = ET.SubElement(frame, q(A, "graphic"))
+    data = ET.SubElement(graphic, q(A, "graphicData"), {"uri": "http://schemas.openxmlformats.org/drawingml/2006/table"})
+    table = ET.SubElement(data, q(A, "tbl"))
+    ET.SubElement(table, q(A, "tblPr"), {"firstRow": "1" if spec["header"] else "0", "bandRow": "1"})
+    grid = ET.SubElement(table, q(A, "tblGrid"))
+    for width in spec["column_widths"]:
+        ET.SubElement(grid, q(A, "gridCol"), {"w": str(width)})
+    for row_index, (row, row_height) in enumerate(zip(spec["rows"], spec["row_heights"]), 1):
+        tr = ET.SubElement(table, q(A, "tr"), {"h": str(row_height)})
+        for column_index, text in enumerate(row, 1):
+            tc = ET.SubElement(tr, q(A, "tc"))
+            tx_body = ET.SubElement(tc, q(A, "txBody"))
+            ET.SubElement(tx_body, q(A, "bodyPr"))
+            ET.SubElement(tx_body, q(A, "lstStyle"))
+            paragraph = ET.SubElement(tx_body, q(A, "p"))
+            ET.SubElement(paragraph, q(A, "pPr"), {"algn": "l" if column_index == 1 else "ctr"})
+            run = ET.SubElement(paragraph, q(A, "r"))
+            highlighted = row_index == spec["highlight_row"]
+            bold = highlighted or (spec["header"] and row_index == 1)
+            r_pr = ET.SubElement(run, q(A, "rPr"), {"lang": "zh-CN", "sz": str(int(round(spec["font_size_pt"] * 100))), "b": "1" if bold else "0", "dirty": "0"})
+            text_color = spec["text_color"] if highlighted or not (spec["header"] and row_index == 1) else spec["header_text_color"]
+            color_fill(r_pr, text_color)
+            apply_table_typefaces(r_pr, spec["font_family"])
+            text_node = ET.SubElement(run, q(A, "t"))
+            text_node.text = text
+            if text != text.strip():
+                text_node.set(q(XML, "space"), "preserve")
+            end_pr = ET.SubElement(paragraph, q(A, "endParaRPr"), {"lang": "zh-CN", "sz": str(int(round(spec["font_size_pt"] * 100))), "b": "1" if bold else "0", "dirty": "0"})
+            color_fill(end_pr, text_color)
+            apply_table_typefaces(end_pr, spec["font_family"])
+            tc_pr = ET.SubElement(tc, q(A, "tcPr"), {"marL": "76200", "marR": "76200", "marT": "38100", "marB": "38100", "anchor": "ctr"})
+            for edge in ("lnL", "lnR", "lnT", "lnB"):
+                line = ET.SubElement(tc_pr, q(A, edge), {"w": "12700"})
+                color_fill(line, spec["grid_color"])
+                ET.SubElement(line, q(A, "prstDash"), {"val": "solid"})
+            if highlighted:
+                fill = spec["highlight_fill"]
+            elif spec["header"] and row_index == 1:
+                fill = spec["header_fill"]
+            else:
+                fill = spec["alternate_fill"] if row_index % 2 == 0 else spec["body_fill"]
+            color_fill(tc_pr, fill)
+    ext_list = tree.find("p:extLst", {"p": P})
+    if ext_list is not None:
+        tree.insert(list(tree).index(ext_list), frame)
+    else:
+        tree.append(frame)
+
+
+def table_of(shape: ET.Element) -> ET.Element:
+    table = shape.find("a:graphic/a:graphicData/a:tbl", {"a": A})
+    if table is None:
+        fail("NATIVE_TABLE_MISSING", "Selected graphic frame does not contain a native table")
+    return table
+
+
+def table_values_of(shape: ET.Element) -> list[list[str]]:
+    values = []
+    for row in table_of(shape).findall("a:tr", {"a": A}):
+        values.append(["".join(node.text or "" for node in cell.findall(".//" + q(A, "t"))) for cell in row.findall("a:tc", {"a": A})])
+    return values
+
+
+def table_cell_fill(cell: ET.Element) -> str | None:
+    color = cell.find("a:tcPr/a:solidFill/a:srgbClr", {"a": A})
+    return color.get("val") if color is not None else None
+
+
+def table_text_style_record(r_pr: ET.Element | None) -> dict:
+    record = run_style_record(r_pr)
+    color = r_pr.find("a:solidFill/a:srgbClr", {"a": A}) if r_pr is not None else None
+    record["color"] = color.get("val") if color is not None else None
+    record["typefaces"] = [r_pr.find("a:" + tag, {"a": A}).get("typeface") if r_pr is not None and r_pr.find("a:" + tag, {"a": A}) is not None else None for tag in ("latin", "ea", "cs")]
+    return record
+
+
+def table_border_records(cell: ET.Element) -> list[dict]:
+    records = []
+    for edge in ("lnL", "lnR", "lnT", "lnB"):
+        line = cell.find("a:tcPr/a:" + edge, {"a": A})
+        color = line.find("a:solidFill/a:srgbClr", {"a": A}) if line is not None else None
+        dash = line.find("a:prstDash", {"a": A}) if line is not None else None
+        records.append({"edge": edge, "width": int(line.get("w")) if line is not None and line.get("w", "").isdigit() else None, "color": color.get("val") if color is not None else None, "dash": dash.get("val") if dash is not None else None})
+    return records
 
 
 class Deck:
@@ -834,6 +1342,9 @@ def content_type_override(root: ET.Element, part: str, mime: str | None) -> None
 
 
 def validate_plan(plan: dict) -> None:
+    unknown_root = set(plan) - {"schema_version", "base_deck", "slides", "case_id"}
+    if unknown_root:
+        fail("UNKNOWN_PLAN_FIELD", "Unsupported root plan fields", fields=sorted(unknown_root))
     if plan.get("schema_version") != "academic-ppt-template/v1":
         fail("UNSUPPORTED_PLAN_SCHEMA", "Expected schema_version=academic-ppt-template/v1")
     if not isinstance(plan.get("base_deck"), str) or not plan["base_deck"]:
@@ -845,6 +1356,9 @@ def validate_plan(plan: dict) -> None:
     for index, slide in enumerate(slides, 1):
         if not isinstance(slide, dict):
             fail("INVALID_SLIDE_PLAN", "Each slide plan must be an object", index=index)
+        unknown_slide = set(slide) - {"slide_id", "source_slide", "expected_layout", "evidence", "text", "images", "geometry", "remove_shapes", "tables", "notes", "role", "transition"}
+        if unknown_slide:
+            fail("UNKNOWN_SLIDE_FIELD", "Unsupported slide plan fields", index=index, fields=sorted(unknown_slide))
         slide_id = slide.get("slide_id")
         if not isinstance(slide_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", slide_id):
             fail("INVALID_SLIDE_ID", "slide_id must be a short portable identifier", index=index)
@@ -853,6 +1367,8 @@ def validate_plan(plan: dict) -> None:
         seen.add(slide_id)
         if not isinstance(slide.get("source_slide"), int) or isinstance(slide.get("source_slide"), bool):
             fail("SOURCE_SLIDE_REQUIRED", "source_slide must be a 1-based integer", slide_id=slide_id)
+        if slide["source_slide"] < 1:
+            fail("SOURCE_SLIDE_OUT_OF_RANGE", "source_slide must be at least 1", slide_id=slide_id)
         evidence = slide.get("evidence")
         if not isinstance(evidence, list) or not evidence:
             fail("EVIDENCE_REQUIRED", "Every slide needs at least one source locator", slide_id=slide_id)
@@ -861,11 +1377,48 @@ def validate_plan(plan: dict) -> None:
                     or not isinstance(item.get("locator"), str) or not item["locator"].strip() \
                     or not isinstance(item.get("supports"), str) or not item["supports"].strip():
                 fail("INVALID_EVIDENCE", "Evidence needs source, locator, and supports", slide_id=slide_id)
-        for group in ("text", "images"):
+        for group in ("text", "images", "geometry"):
             if group in slide and not isinstance(slide[group], dict):
                 fail("INVALID_SLIDE_GROUP", f"{group} must be an object keyed by selectors", slide_id=slide_id)
+        for selector, geometry in slide.get("geometry", {}).items():
+            if not isinstance(selector, str) or not selector:
+                fail("INVALID_GEOMETRY_SELECTOR", "Geometry selectors must be nonempty strings", slide_id=slide_id)
+            normalize_geometry_spec(geometry)
+        if "remove_shapes" in slide:
+            removed = slide["remove_shapes"]
+            if not isinstance(removed, list) or any(not isinstance(selector, str) for selector in removed) or len(set(removed)) != len(removed):
+                fail("INVALID_REMOVE_SHAPES", "remove_shapes must be an array of unique name:VALUE selectors", slide_id=slide_id)
+            for selector in removed:
+                if not selector.startswith("name:") or not selector[5:]:
+                    fail("REMOVE_REQUIRES_NAME", "remove_shapes accepts only explicit name:VALUE selectors", slide_id=slide_id)
+                for group in ("text", "images", "geometry"):
+                    if selector in slide.get(group, {}):
+                        fail("REMOVE_EDIT_CONFLICT", "A removed shape cannot also be edited on the same slide", slide_id=slide_id, selector=selector, group=group)
+        if "tables" in slide:
+            if not isinstance(slide["tables"], list):
+                fail("INVALID_TABLE_GROUP", "tables must be an array of native table specifications", slide_id=slide_id)
+            table_names = set()
+            for table in slide["tables"]:
+                normalized = normalize_table_spec(table)
+                if "name:" + normalized["name"] in slide.get("remove_shapes", []):
+                    fail("REMOVE_EDIT_CONFLICT", "A removed shape name cannot be reused by a new table on the same slide", slide_id=slide_id, table=normalized["name"])
+                if normalized["name"] in table_names:
+                    fail("DUPLICATE_TABLE_NAME", "Table names must be unique within a slide", slide_id=slide_id, table=normalized["name"])
+                table_names.add(normalized["name"])
         if "notes" in slide and not isinstance(slide["notes"], str):
             fail("INVALID_NOTES", "notes must be a string; newlines separate paragraphs", slide_id=slide_id)
+
+
+def planned_image_input_paths(plan: dict, plan_dir: Path) -> dict[str, Path]:
+    paths = {}
+    for slide_index, slide in enumerate(plan.get("slides", []), 1):
+        if not isinstance(slide, dict):
+            continue
+        for selector, spec in slide.get("images", {}).items():
+            if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                path = Path(spec["path"])
+                paths[f"image:slide_{slide_index}:{selector}"] = path if path.is_absolute() else (plan_dir / path).resolve()
+    return paths
 
 
 def apply_plan(plan_path: Path, output: Path, audit_path: Path | None = None) -> dict:
@@ -876,15 +1429,20 @@ def apply_plan(plan_path: Path, output: Path, audit_path: Path | None = None) ->
     base = Path(plan["base_deck"])
     if not base.is_absolute():
         base = (plan_dir / base).resolve()
-    paths = {"plan": plan_path.resolve(), "base_deck": base.resolve(), "output": output.resolve()}
+    input_paths = {"plan": plan_path.resolve(), "base_deck": base.resolve()}
+    input_paths.update(planned_image_input_paths(plan, plan_dir))
+    output_path = output.resolve()
+    failure_audit_path = output.with_suffix(".audit.failed.json").resolve()
+    output_paths = {"output": output_path, "failure_audit": failure_audit_path}
     if audit_path is not None:
-        paths["audit"] = audit_path.resolve()
-    reverse = {}
-    for label, path in paths.items():
-        if path in reverse:
-            code = "INPLACE_EDIT_FORBIDDEN" if {label, reverse[path]} == {"base_deck", "output"} else "OUTPUT_PATH_COLLISION"
-            fail(code, "Input and output paths must be distinct", paths=[reverse[path], label], path=str(path))
-        reverse[path] = label
+        output_paths["audit"] = audit_path.resolve()
+    for output_label, candidate_output in output_paths.items():
+        for input_label, input_path in input_paths.items():
+            if candidate_output == input_path:
+                code = "INPLACE_EDIT_FORBIDDEN" if {output_label, input_label} == {"output", "base_deck"} else "OUTPUT_PATH_COLLISION"
+                fail(code, "Input and output paths must be distinct", paths=[input_label, output_label], path=str(candidate_output))
+    if output_path == failure_audit_path or (audit_path is not None and audit_path.resolve() in {output_path, failure_audit_path}):
+        fail("OUTPUT_PATH_COLLISION", "Output, audit, and derived failure audit paths must be distinct", paths=list(output_paths))
     deck = Deck(base)
     custom_shows = deck.presentation.find("p:custShowLst", {"p": P})
     if custom_shows is not None and list(custom_shows):
@@ -909,6 +1467,12 @@ def apply_plan(plan_path: Path, output: Path, audit_path: Path | None = None) ->
     notes_counter = max(notes_numbers, default=0)
     existing_ids = [int(item.get("id")) for item in deck.presentation.findall("p:sldIdLst/p:sldId", {"p": P}) if item.get("id", "").isdigit()]
     next_slide_id = max(existing_ids + [255]) + 1
+    slide_size_node = deck.presentation.find("p:sldSz", {"p": P})
+    if slide_size_node is None:
+        fail("MISSING_SLIDE_SIZE", "Presentation has no slide size")
+    slide_size = (int(slide_size_node.get("cx", "0")), int(slide_size_node.get("cy", "0")))
+    if min(slide_size) <= 0:
+        fail("INVALID_SLIDE_SIZE", "Slide dimensions must be positive")
     slide_id_list = deck.presentation.find("p:sldIdLst", {"p": P})
     if slide_id_list is None:
         fail("MISSING_SLIDE_ID_LIST", "Presentation has no slide ID list")
@@ -935,9 +1499,13 @@ def apply_plan(plan_path: Path, output: Path, audit_path: Path | None = None) ->
         deck.entries[rels_name(new_part)] = xml_bytes(rel_root)
         layout_part = deck.layout_for(new_part)
         layout_root = parse_xml(deck.entries[layout_part])
+        master_part = first_target(deck.entries, layout_part, RT_MASTER)
+        master_root = parse_xml(deck.entries[master_part]) if master_part in deck.entries else None
         expected = spec.get("expected_layout")
         if expected is not None and expected not in {layout_part, layout_root.find("p:cSld", {"p": P}).get("name", "")}:
             fail("LAYOUT_MISMATCH", "Source slide does not use expected layout", slide_id=spec["slide_id"], expected=expected, actual=layout_part)
+        for selector in spec.get("remove_shapes", []):
+            remove_named_shape(root, selector, {group: spec.get(group, {}) for group in ("text", "images", "geometry")})
         for selector, raw_value in spec.get("text", {}).items():
             create = isinstance(raw_value, dict) and raw_value.get("create_from_layout") is True
             value = dict(raw_value) if isinstance(raw_value, dict) else raw_value
@@ -962,7 +1530,11 @@ def apply_plan(plan_path: Path, output: Path, audit_path: Path | None = None) ->
                     shape = clone_placeholder_from_layout(root, layout_root, selector)
                 else:
                     raise
-            set_picture(deck.entries, new_part, root, rel_root, shape, value, plan_dir, layout_root, deck.content_types)
+            set_picture(deck.entries, new_part, root, rel_root, shape, value, plan_dir, layout_root, deck.content_types, master_root, slide_size)
+        for selector, geometry in spec.get("geometry", {}).items():
+            set_geometry(select_shape(root, selector), geometry, layout_root, slide_size, master_root)
+        for table in spec.get("tables", []):
+            add_table(root, table, slide_size)
         if "notes" in spec or original_notes.get(source_part) in deck.entries:
             if notes_master is None:
                 fail("NOTES_MASTER_MISSING", "Cannot create standards-compliant notes without a notes master", slide_id=spec["slide_id"])
@@ -1013,10 +1585,12 @@ def apply_plan(plan_path: Path, output: Path, audit_path: Path | None = None) ->
         write_package(deck.entries, deck.order, candidate)
         audit = audit_deck(candidate, plan_path)
         if audit["status"] != "pass":
-            write_json(output.with_suffix(".audit.failed.json"), audit)
-            fail("POST_WRITE_AUDIT_FAILED", "Candidate failed structural audit; previous output was not replaced", failure_audit=str(output.with_suffix(".audit.failed.json")))
-        os.replace(candidate, output)
+            write_json(failure_audit_path, audit)
+            fail("POST_WRITE_AUDIT_FAILED", "Candidate failed structural audit; previous output was not replaced", failure_audit=str(failure_audit_path))
         audit["output_file"] = output.name
+        if audit_path is not None:
+            write_json(audit_path, audit)
+        os.replace(candidate, output)
         return audit
     finally:
         if candidate.exists():
@@ -1031,6 +1605,7 @@ def expected_paragraphs(value: object) -> list[str]:
 def audit_deck(deck_path: Path, plan_path: Path) -> dict:
     plan = load_json(plan_path)
     plan_bytes = plan_path.read_bytes()
+    plan_dir = plan_path.resolve().parent
     validate_plan(plan)
     checks = []
     errors = []
@@ -1099,6 +1674,8 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
         return {"status": "fail", "checks": checks, "errors": errors, "scientific_content_checked": False, "visual_render_checked": False}
     base_deck = None
     source_notes_by_index = {}
+    source_context_by_index = {}
+    source_range_errors = []
     try:
         base = Path(plan["base_deck"])
         if not base.is_absolute():
@@ -1109,15 +1686,26 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
             slide_number = source_spec["source_slide"]
             if 1 <= slide_number <= len(base_paths):
                 source_part = base_paths[slide_number - 1]
+                source_root = parse_xml(base_deck.entries[source_part])
+                source_layout_part = base_deck.layout_for(source_part)
+                source_layout_root = parse_xml(base_deck.entries[source_layout_part])
+                source_master_part = first_target(base_deck.entries, source_layout_part, RT_MASTER)
+                source_master_root = parse_xml(base_deck.entries[source_master_part]) if source_master_part in base_deck.entries else None
+                source_context_by_index[source_index] = {"root": source_root, "layout": source_layout_root, "master": source_master_root}
                 source_notes_part = base_deck.notes_for(source_part)
                 source_notes_by_index[source_index] = {
                     "present": source_notes_part is not None,
                     "text": notes_text(parse_xml(base_deck.entries[source_notes_part])) if source_notes_part else None,
                 }
+            else:
+                source_range_errors.append({"slide_index": source_index, "source_slide": slide_number, "base_slide_count": len(base_paths)})
         check("base_deck_available", True)
+        check("source_slide_range", not source_range_errors, {"errors": source_range_errors})
     except PptxError as exc:
         check("base_deck_available", False, {"code": exc.code, "message": exc.message})
     check("slide_count", len(paths) == len(plan["slides"]), {"expected": len(plan["slides"]), "actual": len(paths)})
+    slide_size_node = deck.presentation.find("p:sldSz", {"p": P})
+    audit_slide_size = (int(slide_size_node.get("cx", "0")), int(slide_size_node.get("cy", "0"))) if slide_size_node is not None else (0, 0)
     for index, (part, spec) in enumerate(zip(paths, plan["slides"]), 1):
         prefix = f"slide_{index}"
         root = parse_xml(deck.entries[part])
@@ -1138,11 +1726,58 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
             if isinstance(expected_value, dict):
                 expected_value.pop("create_from_layout", None)
             try:
-                actual = paragraphs_of(select_shape(root, selector))
+                shape = select_shape(root, selector)
+                actual = paragraphs_of(shape)
                 expected = expected_paragraphs(expected_value)
                 check(prefix + ".text." + selector, actual == expected, {"expected": expected, "actual": actual})
+                expected_formats = expected_paragraph_formats(expected_value)
+                if any(expected_formats):
+                    actual_formats = paragraph_formats_of(shape)
+                    formats_ok = len(actual_formats) == len(expected_formats) and all(
+                        all(actual_formats[index].get(key) == expected_value for key, expected_value in requested.items())
+                        for index, requested in enumerate(expected_formats)
+                    )
+                    check(prefix + ".text_format." + selector, formats_ok, {"expected": expected_formats, "actual": actual_formats})
+                expected_styles = expected_text_styles(expected_value)
+                if any(expected_styles):
+                    actual_styles = text_styles_of(shape)
+                    style_errors = []
+                    for paragraph_index, requested in enumerate(expected_styles):
+                        if paragraph_index >= len(actual_styles):
+                            style_errors.append({"paragraph": paragraph_index + 1, "error": "missing paragraph"})
+                            continue
+                        actual_style = actual_styles[paragraph_index]
+                        if "level" in requested and actual_style["level"] != requested["level"]:
+                            style_errors.append({"paragraph": paragraph_index + 1, "field": "level", "expected": requested["level"], "actual": actual_style["level"]})
+                        for field in ("font_size", "bold", "italic"):
+                            if field not in requested:
+                                continue
+                            targets = actual_style["runs"] + [actual_style["end"]]
+                            for target in targets:
+                                if target.get(field) != requested[field]:
+                                    style_errors.append({"paragraph": paragraph_index + 1, "field": field, "expected": requested[field], "actual": target.get(field)})
+                    check(prefix + ".text_style." + selector, len(actual_styles) == len(expected_styles) and not style_errors, {"expected": expected_styles, "actual": actual_styles, "errors": style_errors})
             except PptxError as exc:
                 check(prefix + ".text." + selector, False, {"code": exc.code, "message": exc.message})
+        for selector in spec.get("remove_shapes", []):
+            try:
+                select_shape(root, selector)
+                check(prefix + ".removed." + selector, False, {"message": "Shape remains on the cloned slide"})
+            except PptxError as exc:
+                check(prefix + ".removed." + selector, exc.code == "PLACEHOLDER_NOT_FOUND", {"code": exc.code})
+        for selector, geometry in spec.get("geometry", {}).items():
+            normalized = normalize_geometry_spec(geometry)
+            try:
+                shape = select_shape(root, selector)
+                xfrm = direct_xfrm(shape)
+                off = xfrm.find("a:off", {"a": A})
+                ext = xfrm.find("a:ext", {"a": A})
+                actual = {"x": int(off.get("x")), "y": int(off.get("y")), "width": int(ext.get("cx")), "height": int(ext.get("cy"))}
+                matches = all(actual[key] == expected for key, expected in normalized.items())
+                inside = actual["x"] >= 0 and actual["y"] >= 0 and actual["x"] + actual["width"] <= audit_slide_size[0] and actual["y"] + actual["height"] <= audit_slide_size[1]
+                check(prefix + ".geometry." + selector, matches and inside, {"expected": normalized, "actual": actual, "inside_slide": inside})
+            except (PptxError, AttributeError, TypeError, ValueError) as exc:
+                check(prefix + ".geometry." + selector, False, {"message": str(exc)})
         notes_part = deck.notes_for(part)
         notes_root = parse_xml(deck.entries[notes_part]) if notes_part else None
         actual_notes = notes_text(notes_root) if notes_root is not None else None
@@ -1165,6 +1800,11 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
             check(prefix + ".notes_structure", structure_ok, {"placeholders": note_types, "slide_backlink": notes_back, "notes_master": notes_master_link})
         for selector, image_spec in spec.get("images", {}).items():
             try:
+                unknown_image = set(image_spec) - {"path", "fit", "create_from_layout", "container", "z_order"}
+                if unknown_image:
+                    fail("UNKNOWN_IMAGE_OPTION", "Unsupported image options", options=sorted(unknown_image))
+                if image_spec.get("z_order", "preserve") not in {"preserve", "front"}:
+                    fail("INVALID_IMAGE_Z_ORDER", "Image z_order must be preserve or front")
                 shape = select_shape(root, selector)
                 blip = shape.find("p:blipFill/a:blip", {"p": P, "a": A})
                 rid = blip.get(q(R, "embed")) if blip is not None else None
@@ -1173,19 +1813,84 @@ def audit_deck(deck_path: Path, plan_path: Path) -> dict:
                 media = resolve_target(part, rel.get("Target")) if rel is not None else ""
                 exists = media in deck.entries
                 check(prefix + ".image_target." + selector, exists, {"media": media})
-                if exists:
-                    width, height, _, _ = image_info(deck.entries[media], Path(media).suffix)
-                    xfrm = direct_xfrm(shape)
-                    ext = xfrm.find("a:ext", {"a": A})
-                    shape_ratio = int(ext.get("cx")) / int(ext.get("cy"))
-                    fit = image_spec.get("fit", "contain")
-                    if fit == "contain":
-                        ratio_ok = abs(shape_ratio - width / height) <= 0.002 * max(1, width / height)
+                context = source_context_by_index.get(index)
+                if context is None:
+                    fail("SOURCE_SLIDE_OUT_OF_RANGE", "No source slide context is available for image audit")
+                source_root = copy.deepcopy(context["root"])
+                try:
+                    source_shape = select_shape(source_root, selector)
+                except PptxError as exc:
+                    if exc.code == "PLACEHOLDER_NOT_FOUND" and image_spec.get("create_from_layout") is True:
+                        source_shape = clone_placeholder_from_layout(source_root, context["layout"], selector)
                     else:
-                        ratio_ok = shape.find("p:blipFill/a:srcRect", {"p": P, "a": A}) is not None or abs(shape_ratio - width / height) < 1e-9
-                    check(prefix + ".image_aspect." + selector, ratio_ok, {"fit": fit})
-            except (PptxError, AttributeError, TypeError, ZeroDivisionError) as exc:
+                        raise
+                expected_image = expected_picture_geometry(source_shape, image_spec, plan_dir, context["layout"], context["master"], audit_slide_size)
+                if exists:
+                    actual_hash = sha256(deck.entries[media])
+                    check(prefix + ".image_content." + selector, actual_hash == expected_image["sha256"], {"expected_sha256": expected_image["sha256"], "actual_sha256": actual_hash})
+                    xfrm = direct_xfrm(shape)
+                    off = xfrm.find("a:off", {"a": A})
+                    ext = xfrm.find("a:ext", {"a": A})
+                    actual_geometry = {"x": int(off.get("x")), "y": int(off.get("y")), "cx": int(ext.get("cx")), "cy": int(ext.get("cy"))}
+                    src_node = shape.find("p:blipFill/a:srcRect", {"p": P, "a": A})
+                    actual_src = dict(src_node.attrib) if src_node is not None else {}
+                    geometry_ok = actual_geometry == expected_image["geometry"] and actual_src == expected_image["srcRect"]
+                    check(prefix + ".image_geometry." + selector, geometry_ok, {"expected_geometry": expected_image["geometry"], "actual_geometry": actual_geometry, "expected_srcRect": expected_image["srcRect"], "actual_srcRect": actual_src})
+                    if image_spec.get("z_order") == "front":
+                        tree = root.find("p:cSld/p:spTree", {"p": P})
+                        drawable = [item for item in tree if item.tag in SHAPE_TAGS]
+                        check(prefix + ".image_z_order." + selector, bool(drawable) and drawable[-1] is shape, {"shape_count": len(drawable)})
+            except (PptxError, OSError, AttributeError, TypeError, ValueError, ZeroDivisionError) as exc:
                 check(prefix + ".image." + selector, False, {"message": str(exc)})
+        for table_spec in spec.get("tables", []):
+            normalized = normalize_table_spec(table_spec)
+            table_prefix = prefix + ".table." + normalized["name"]
+            try:
+                shape = select_shape(root, "name:" + normalized["name"])
+                table = table_of(shape)
+                actual_values = table_values_of(shape)
+                check(table_prefix + ".values", actual_values == normalized["rows"], {"expected": normalized["rows"], "actual": actual_values})
+                xfrm = direct_xfrm(shape)
+                off = xfrm.find("a:off", {"a": A})
+                ext = xfrm.find("a:ext", {"a": A})
+                actual_geometry = {key: int(node.get(key)) for key, node in (("x", off), ("y", off), ("cx", ext), ("cy", ext))}
+                expected_geometry = {"x": normalized["x"], "y": normalized["y"], "cx": normalized["width"], "cy": normalized["height"]}
+                geometry_ok = actual_geometry == expected_geometry
+                inside = normalized["x"] >= 0 and normalized["y"] >= 0 and normalized["x"] + normalized["width"] <= audit_slide_size[0] and normalized["y"] + normalized["height"] <= audit_slide_size[1]
+                check(table_prefix + ".geometry", geometry_ok and inside, {"expected": expected_geometry, "actual": actual_geometry, "inside_slide": inside})
+                actual_widths = [int(item.get("w")) for item in table.findall("a:tblGrid/a:gridCol", {"a": A})]
+                actual_heights = [int(item.get("h")) for item in table.findall("a:tr", {"a": A})]
+                check(table_prefix + ".grid", actual_widths == normalized["column_widths"] and actual_heights == normalized["row_heights"], {"expected_columns": normalized["column_widths"], "actual_columns": actual_widths, "expected_rows": normalized["row_heights"], "actual_rows": actual_heights})
+                table_properties = table.find("a:tblPr", {"a": A})
+                properties_ok = table_properties is not None and table_properties.get("firstRow") == ("1" if normalized["header"] else "0") and table_properties.get("bandRow") == "1"
+                check(table_prefix + ".table_properties", properties_ok, {"expected_firstRow": "1" if normalized["header"] else "0", "actual_firstRow": table_properties.get("firstRow") if table_properties is not None else None})
+                style_errors = []
+                for row_index, row in enumerate(table.findall("a:tr", {"a": A}), 1):
+                    highlighted = row_index == normalized["highlight_row"]
+                    expected_bold = highlighted or (normalized["header"] and row_index == 1)
+                    if highlighted:
+                        expected_fill = normalized["highlight_fill"]
+                        expected_color = normalized["text_color"]
+                    elif normalized["header"] and row_index == 1:
+                        expected_fill = normalized["header_fill"]
+                        expected_color = normalized["header_text_color"]
+                    else:
+                        expected_fill = normalized["alternate_fill"] if row_index % 2 == 0 else normalized["body_fill"]
+                        expected_color = normalized["text_color"]
+                    for column_index, cell in enumerate(row.findall("a:tc", {"a": A}), 1):
+                        expected_style = {"font_size": int(round(normalized["font_size_pt"] * 100)), "bold": expected_bold, "italic": None, "color": expected_color, "typefaces": [normalized["font_family"]] * 3}
+                        # add_table intentionally leaves italic unspecified; only declared table style fields are compared below.
+                        expected_style.pop("italic")
+                        run_properties = cell.findall("a:txBody/a:p/a:r/a:rPr", {"a": A}) + cell.findall("a:txBody/a:p/a:endParaRPr", {"a": A})
+                        actual_styles = [{key: value for key, value in table_text_style_record(r_pr).items() if key != "italic"} for r_pr in run_properties]
+                        expected_borders = [{"edge": edge, "width": 12700, "color": normalized["grid_color"], "dash": "solid"} for edge in ("lnL", "lnR", "lnT", "lnB")]
+                        actual = {"fill": table_cell_fill(cell), "styles": actual_styles, "borders": table_border_records(cell)}
+                        expected = {"fill": expected_fill, "styles": [expected_style] * len(actual_styles), "borders": expected_borders}
+                        if actual != expected or not actual_styles:
+                            style_errors.append({"row": row_index, "column": column_index, "expected": expected, "actual": actual})
+                check(table_prefix + ".cell_styles", not style_errors, {"errors": style_errors})
+            except (PptxError, AttributeError, TypeError, ValueError, ZeroDivisionError) as exc:
+                check(table_prefix, False, {"message": str(exc)})
         check(prefix + ".evidence", bool(spec.get("evidence")), {"count": len(spec.get("evidence", []))})
     slide_parts_on_disk = {name for name in deck.entries if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)}
     check("no_orphan_slide_parts", slide_parts_on_disk == set(paths), {"disk_parts": len(slide_parts_on_disk), "referenced": len(paths)})
@@ -1246,14 +1951,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "apply":
             result = apply_plan(args.plan, args.output, args.audit)
-            write_json(args.audit, result)
             print(json.dumps({"status": result["status"], "slide_count": result["slide_count"], "output": str(args.output), "audit": str(args.audit)}, ensure_ascii=False))
             return 0
         audit_plan = load_json(args.plan)
         audit_base = Path(audit_plan.get("base_deck", ""))
         if not audit_base.is_absolute():
             audit_base = (args.plan.resolve().parent / audit_base).resolve()
-        for input_path in (args.deck, args.plan, audit_base):
+        audit_inputs = [args.deck, args.plan, audit_base] + list(planned_image_input_paths(audit_plan, args.plan.resolve().parent).values())
+        for input_path in audit_inputs:
             if args.output.resolve() == input_path.resolve():
                 fail("OUTPUT_PATH_COLLISION", "Audit JSON must not overwrite deck, plan, or base_deck", path=str(input_path))
         result = audit_deck(args.deck, args.plan)

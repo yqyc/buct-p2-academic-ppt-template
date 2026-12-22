@@ -18,7 +18,7 @@ description: 将论文或科研材料适配到指定PPTX模板或起始稿，保
 
 在 `/app/work/candidate-<task>/` 中生成新版本，不覆盖输入或上一版可用稿。首个成功技术版本应立即作为**临时部分交付**复制到 `/app/output`，随后继续完善；最终状态必须反映实际完成范围。
 
-从首次读取输入起记录UTC开始时间，并至少分段记录“输入与定向抽取、页面计划、首个可编辑候选、首次真实渲染、视觉修复、最终交付”的实际开始/结束或累计耗时。重复环境探测、重复模板inspect、重复编写相同COM函数和逐处开关PowerPoint都应合并；一次COM构建会话内批量完成文本、原生表格、图片、备注和保存。首次渲染前按内容量规划图幅、栏宽和真实段落，渲染后把可见问题一次性列入修复清单，再进行必要的最终复验；不得为省时省略科学回源、最终真实渲染或任何一页目检。若预算耗尽，保存最后可用稿并如实partial，不伪造分阶段耗时。
+从首次读取输入起记录UTC开始时间，并至少分段记录“输入与定向抽取、页面计划、首个可编辑候选、首次真实渲染、视觉修复、最终交付”的实际开始/结束或累计耗时。重复环境探测、重复模板inspect、重复编写相同COM函数和逐处开关PowerPoint都应合并；文本、原生表格、图片、备注、已有形状几何和明确删除优先在一次Python `apply` 中批量完成。只有计划schema不能表达且任务确需的操作才使用COM，并在一个会话内批量完成和保存。首次渲染前按内容量规划图幅、栏宽和真实段落，渲染后把可见问题一次性列入修复清单，再进行必要的最终复验；不得为省时省略科学回源、最终真实渲染或任何一页目检。若预算耗尽，保存最后可用稿并如实partial，不伪造分阶段耗时。
 
 编写页面计划时同步建立证据映射、视觉复核和 `result.json` 骨架，在各阶段真实完成后更新，不把全部来源整理、哈希和报告留到最后。骨架不得提前声明科学或视觉通过。最终先依据实际耗时与完成范围确定 `result.status`，再运行一次交付一致性校验；`verify_delivery.py` 正在写出的 `--output` 文件不要求预先存在。若校验发现真实不一致，修复后复验；不得先按complete试跑、确认超时后再补改partial，以此增加无效轮次。
 
@@ -76,11 +76,13 @@ python "$SKILL_DIR/scripts/pptx_adapt.py" apply \
 ```
 
 - `slides` 的顺序就是输出页序，数量必须满足案例要求。
-- 文本默认继承主题字体、颜色和字号。用段落数组表达层级；不要嵌入换行代替段落，不要为塞入长文而缩小到难以阅读。
+- 文本默认继承主题字体、颜色和字号。用段落数组表达层级；不要嵌入换行代替段落，不要为塞入长文而缩小到难以阅读。自然段可在对象级或段级设置 `first_line_indent_pt`、`space_after_pt`、`line_spacing`；编号条目不要套用自然段首行缩进。
+- `tables` 直接生成可编辑 `a:tbl` 原生表格，声明页面坐标、行列值、列宽、字号、可选字体和高亮行；数字单元格写成字符串以保留显式精度。`geometry` 用点单位调整已有文本/图形/连接线的位置和尺寸，缺省几何以slide→layout→master顺序解析；图片仍由 `images.fit` 等比适配，不用几何字段拉伸；需要重排图幅时，可在 `images.container` 中先声明点单位容器，再执行contain/cover。扩大背景后若遮住图片，可显式使用 `images.z_order="front"` 并复查遮挡关系。
+- `remove_shapes` 仅接受 `name:VALUE`，用于删除克隆页中明确列出的无关校徽、照片或旧内容实例，不修改layout/master；同一形状不得同时删除和编辑，新表格也不得复用被删名称。所有删除和几何调整都要经过独立audit及实际渲染。
 - 选择器优先使用检查得到的 `idx:N`；`title`匹配普通/居中标题，`body`在双栏页通常有歧义。
-- 图片默认 `contain`；只有允许居中裁切时用 `cover`。不支持拉伸。
+- 图片默认 `contain`；只有允许居中裁切时用 `cover`，不支持拉伸。`container` 必须完整给出 `x_pt/y_pt/width_pt/height_pt` 且位于页内；它在等比适配前设置可用区域，不是最终拉伸尺寸。`z_order` 仅接受 `preserve/front`，前置图片必须同时通过顺序audit和逐页目检。
 - 每页备注补充过渡、强调点和回答问题时所需的来源，不简单复读页面文字。
-- 输出必须与 `base_deck` 不同。失败时保留上一版，阅读结构化错误码后修复计划；不要反复覆盖或绕过审计。
+- 输出必须与 `base_deck`、计划、来源图片、最终audit及派生失败audit路径互不冲突。CLI先成功写出最终audit，再原子替换PPTX；audit写入失败不会覆盖上一版。若后续PPTX提交失败，命令返回错误，不把已写audit解释为提交成功。其他失败同样保留上一版，阅读结构化错误码后修复计划；不要反复覆盖或绕过审计。
 
 需要复查已有文件时：
 
@@ -93,9 +95,9 @@ python "$SKILL_DIR/scripts/pptx_adapt.py" audit \
 
 ## 4. 真实渲染与逐页验收
 
-技术审计只证明OOXML结构、指定文本/备注/图片关系和证据字段满足计划；`scientific_content_checked=false`、`visual_render_checked=false` 是刻意保留的边界。apply同时清理未使用的slide图片关系和孤立 `ppt/media`，audit拒绝这两类残留。**结构审计通过不等于科学内容或视觉质量通过。**
+技术审计只证明OOXML结构和计划要求的可确定内容得到满足：除文本/备注精确回读外，还核对显式段落格式、字号/粗斜体/级别、原生表格值/几何/列宽/单元格样式、删除与几何指令，以及计划图片与包内媒体哈希、contain/cover几何和显式前景顺序。`scientific_content_checked=false`、`visual_render_checked=false` 是刻意保留的边界。apply同时清理未使用的slide图片关系和孤立 `ppt/media`，audit拒绝这两类残留。**结构审计通过不等于科学内容或视觉质量通过。**
 
-1. 使用当前环境真实可用的PowerPoint、LibreOffice或任务指定渲染器导出PDF，再逐页转PNG。Windows且COM实际可用时，可调用随附的 `scripts/render_powerpoint.txt`；它记录版本、输入/PDF哈希、文本边界和实际字体名，但不代替目检。需要PowerPoint原生表格、真实自然段或批量文本框时，优先复制并dot-source `scripts/powerpoint_layout.txt`，不要在每个案例重写打开/关闭、AutoSize、段落和表格函数：
+1. 使用当前环境真实可用的PowerPoint、LibreOffice或任务指定渲染器导出PDF，再逐页转PNG。Windows且COM实际可用时，可调用随附的 `scripts/render_powerpoint.txt`；它记录版本、输入/PDF哈希、可用文本边界、原生表格单元格边界和实际字体名，但不代替目检。原生表格、自然段、已有形状几何和明确删除优先使用Python计划字段；只有新增任意文本框、复杂叠放或其他schema外操作确有必要时，才复制并dot-source `scripts/powerpoint_layout.txt`，不要在每个案例重写打开/关闭、AutoSize、段落和表格函数：
 
    ```powershell
    Copy-Item "$SKILL_DIR/scripts/render_powerpoint.txt" "/app/work/candidate-task/render_powerpoint.ps1"
@@ -130,7 +132,7 @@ python "$SKILL_DIR/scripts/pptx_adapt.py" audit \
 
 ### 按需交付一致性复核
 
-当案例需要统一核对原始合同、证据、PPT/PDF/PNG页数与最终哈希，且科学回源和逐页目检记录已真实完成时，可选用 `verify_delivery.py`；它不替代上述验收，也不是V4默认全流程的强制环节：
+当案例需要统一核对原始合同、证据、PPT/PDF/PNG页数与最终哈希，且科学回源和逐页目检记录已真实完成时，可选用 `verify_delivery.py`；它不替代上述验收，也不是每个案例默认全流程的强制环节：
 
 ```bash
 python "$SKILL_DIR/scripts/verify_delivery.py" \
